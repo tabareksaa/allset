@@ -1,0 +1,2 @@
+cryptography>=44,<47
+solders==0.29.0

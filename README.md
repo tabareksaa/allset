@@ -14,7 +14,8 @@ Open the `allset-android` folder in Android Studio, wait for Gradle sync, choose
 
 - `allset-android/` — native Android Studio project.
 - `allset-backend/` — Python API and setup instructions.
+- `allset-chain/` — Solana Anchor escrow program.
 
-Local SQLite data, Android build output, and the separate web preview are excluded from Git.
+The app connects to Phantom through Android deep links and uses Solana Devnet test USDC. The Anchor program must be deployed once before on-chain payments can run. Local SQLite data, generated Android build files, and private signing keys are excluded from Git.
 
-For more setup and API details, see `allset-android/README.md` and `allset-backend/README.md`.
+For setup steps in Turkish, see `BASLANGIC.txt`. For more setup and API details, see `allset-android/README.md`, `allset-backend/README.md`, and `allset-chain/README.md`.

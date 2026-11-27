@@ -7,7 +7,7 @@ import java.net.URL
 
 /** Local development API. For a hosted service, replace this with its HTTPS URL. */
 internal object Api {
-    const val BASE_URL = "http://10.0.2.2:8787"
+    const val BASE_URL = BuildConfig.API_BASE_URL
 
     fun request(path: String, method: String = "GET", token: String? = null, body: JSONObject? = null): JSONObject {
         val connection = (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {

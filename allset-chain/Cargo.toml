@@ -1,0 +1,3 @@
+[workspace]
+members = ["programs/allset_escrow"]
+resolver = "2"

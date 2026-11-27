@@ -3,6 +3,8 @@ package com.allset.mobile
 import android.Manifest
 import android.graphics.Bitmap
 import android.content.pm.PackageManager
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -69,7 +71,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -83,30 +87,41 @@ private val CanvasColor = Color(0xFFF5F7F4)
 private val PaleGreen = Color(0xFFE8F4ED)
 private val LineColor = Color(0xFFE6EBE6)
 
-private data class Person(val id: String, val name: String, val email: String)
-private data class FriendGroup(val id: String, val name: String, val members: List<Person>)
+private data class Person(val id: String, val name: String, val email: String, val walletAddress: String = "")
+private data class FriendGroup(val id: String, val name: String, val ownerId: String, val members: List<Person>)
 private data class BillItem(val id: String, val name: String, val quantity: Int, val unitPriceMinor: Long)
-private data class BillParticipant(val userId: String, val name: String, val amountMinor: Long, val status: String)
+private data class BillParticipant(val userId: String, val name: String, val amountMinor: Long, val status: String, val walletAddress: String)
 private data class Bill(
     val id: String, val code: String, val merchant: String, val location: String, val table: String,
     val status: String, val totalMinor: Long, val paidMinor: Long, val requestsCreated: Boolean,
     val items: List<BillItem>, val participants: List<BillParticipant>, val expiresAt: Long,
+    val merchantWallet: String, val escrowAddress: String, val chainStatus: String,
 )
-private data class PaymentRequest(val id: String, val merchant: String, val code: String, val amountMinor: Long, val status: String)
+private data class PaymentAssignedItem(val name: String, val quantity: Int, val totalMinor: Long)
+private data class PaymentRequest(val id: String, val billId: String, val merchant: String, val code: String, val amountMinor: Long, val status: String, val expiresAt: Long, val billStatus: String, val items: List<PaymentAssignedItem>)
 private data class AuthSubmission(val register: Boolean, val name: String, val email: String, val password: String)
 private enum class AppTab(val title: String, val symbol: String) { ACCOUNT("Hesap", "⌂"), PAYMENTS("Ödemeler", "↗"), GROUPS("Gruplar", "♧"), MERCHANT("İşletme", "▤") }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PhantomRedirects.deliver(intent?.data)
         val initialCode = intent?.data?.takeIf { it.scheme == "allset" && it.host == "bill" }?.lastPathSegment
         setContent { AllSetApp(initialCode) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        PhantomRedirects.deliver(intent.data)
     }
 }
 
 @Composable
 private fun AllSetApp(initialCode: String?) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as ComponentActivity
+    val phantom = remember { PhantomWalletClient(activity) }
     val preferences = remember { context.getSharedPreferences("allset", 0) }
     var token by remember { mutableStateOf(preferences.getString("token", null)) }
     var profile by remember { mutableStateOf<Person?>(null) }
@@ -160,6 +175,94 @@ private fun AllSetApp(initialCode: String?) {
         }
     }
 
+    fun linkWallet() {
+        val currentToken = token ?: return
+        runAction {
+            val walletAddress = phantom.connect()
+            val challenge = withContext(Dispatchers.IO) {
+                Api.request("/api/wallet/challenge", "POST", currentToken, JSONObject().put("address", walletAddress))
+            }
+            val signature = phantom.signMessage(challenge.getString("message"), walletAddress)
+            val linked = withContext(Dispatchers.IO) {
+                Api.request("/api/wallet", "POST", currentToken, JSONObject()
+                    .put("address", walletAddress)
+                    .put("challengeId", challenge.getString("challengeId"))
+                    .put("signature", signature))
+            }
+            profile = linked.getJSONObject("user").toPerson()
+            refresh(currentToken)
+        }
+    }
+
+    fun scanBill() {
+        GmsBarcodeScanning.getClient(context).startScan()
+            .addOnSuccessListener { barcode ->
+                val scanned = barcode.rawValue.orEmpty()
+                val uri = runCatching { Uri.parse(scanned) }.getOrNull()
+                val code = uri?.takeIf { it.scheme == "allset" && it.host == "bill" }?.lastPathSegment
+                if (code.isNullOrBlank()) {
+                    message = "Bu QR kod bir AllSet adisyonu değil."
+                } else {
+                    val currentToken = token ?: return@addOnSuccessListener
+                    runAction {
+                        val result = withContext(Dispatchers.IO) { Api.request("/public/bills/$code") }
+                        activeBill = result.getJSONObject("bill").toBill()
+                        selectedTab = AppTab.ACCOUNT
+                        refresh(currentToken)
+                    }
+                }
+            }
+            .addOnFailureListener { error -> message = error.message ?: "QR kod okutulamadı." }
+    }
+
+    suspend fun runWalletTransaction(unsignedBase64: String, currentToken: String): String {
+        val expectedAddress = profile?.walletAddress?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Önce Phantom cüzdanını bağla.")
+        val signedBase64 = phantom.signTransaction(unsignedBase64, expectedAddress)
+        return withContext(Dispatchers.IO) {
+            Api.request("/api/solana/broadcast", "POST", currentToken,
+                JSONObject().put("transaction", signedBase64)).getString("signature")
+        }
+    }
+
+    fun runEscrowAction(billId: String, action: String) {
+        val currentToken = token ?: return
+        runAction {
+            suspend fun submit(route: String) {
+                val prepared = withContext(Dispatchers.IO) {
+                    Api.request("/api/bills/$billId/escrow/$route", "POST", currentToken, JSONObject())
+                }
+                val signature = runWalletTransaction(prepared.getString("transaction"), currentToken)
+                var confirmed = false
+                var lastError: Exception? = null
+                repeat(18) {
+                    if (!confirmed) {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                Api.request("/api/bills/$billId/escrow/confirm", "POST", currentToken,
+                                    JSONObject().put("kind", prepared.getString("kind")).put("signature", signature))
+                            }
+                            confirmed = true
+                        } catch (error: Exception) {
+                            lastError = error
+                            val retryable = error.message?.contains("henüz", ignoreCase = true) == true ||
+                                error.message?.contains("okunamıyor", ignoreCase = true) == true
+                            if (!retryable) throw error
+                            delay(1500)
+                        }
+                    }
+                }
+                if (!confirmed) throw lastError ?: IllegalStateException("Zincir işlemi doğrulanamadı.")
+            }
+            if (action == "deposit") {
+                val current = withContext(Dispatchers.IO) { Api.request("/api/bills/$billId/escrow", token = currentToken) }
+                if (current.isNull("escrow")) submit("initialize")
+            }
+            submit(action)
+            refresh(currentToken)
+        }
+    }
+
     val localNetworkPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val submission = pendingAuth
         pendingAuth = null
@@ -209,6 +312,14 @@ private fun AllSetApp(initialCode: String?) {
 
     LaunchedEffect(message) { if (message != null) snackbar.showSnackbar(message!!) }
 
+    LaunchedEffect(token) {
+        val current = token ?: return@LaunchedEffect
+        while (true) {
+            delay(15_000)
+            runCatching { refresh(current) }
+        }
+    }
+
     MaterialTheme(colorScheme = lightColorScheme(primary = Forest, onPrimary = Color.White, background = CanvasColor, surface = Color.White, onSurface = Ink)) {
         if (token == null) {
             AuthScreen(busy = busy, error = message, onSubmit = ::authenticate)
@@ -237,8 +348,11 @@ private fun AllSetApp(initialCode: String?) {
                 when (selectedTab) {
                     AppTab.ACCOUNT -> AccountScreen(
                         Modifier.padding(padding), activeBill, groups, selectedGroupId, currentToken, busy,
+                        profile = profile,
                         onGroup = { selectedGroupId = it },
                         onRefresh = { runAction { refresh(currentToken) } },
+                        onWalletConnect = ::linkWallet,
+                        onScan = ::scanBill,
                         onSplitEqual = { ids ->
                             val bill = activeBill ?: return@AccountScreen
                             runAction {
@@ -257,9 +371,22 @@ private fun AllSetApp(initialCode: String?) {
                         },
                         onPaymentTab = { selectedTab = AppTab.PAYMENTS },
                     )
-                    AppTab.PAYMENTS -> PaymentsScreen(Modifier.padding(padding), requests, currentToken)
-                    AppTab.GROUPS -> GroupsScreen(Modifier.padding(padding), groups, currentToken, busy, { runAction(it) }, { refresh(currentToken) })
-                    AppTab.MERCHANT -> MerchantScreen(Modifier.padding(padding), bills, activeBill, currentToken, busy, { runAction(it) }, { bill -> activeBill = bill; selectedTab = AppTab.ACCOUNT }, { refresh(currentToken) })
+                    AppTab.PAYMENTS -> PaymentsScreen(
+                        Modifier.padding(padding), requests, currentToken, profile?.walletAddress.orEmpty(), busy,
+                        onPay = { request -> runEscrowAction(request.billId, "deposit") },
+                        onRefund = { request -> runEscrowAction(request.billId, "refund") },
+                        onRefresh = { runAction { refresh(currentToken) } },
+                    )
+                    AppTab.GROUPS -> GroupsScreen(
+                        Modifier.padding(padding), groups, currentToken, busy, profile?.id.orEmpty(),
+                        { group, person -> runAction { withContext(Dispatchers.IO) { Api.request("/api/groups/${group.id}/members", "DELETE", currentToken, JSONObject().put("userId", person.id)) }; refresh(currentToken) } },
+                        { runAction(it) }, { refresh(currentToken) },
+                    )
+                    AppTab.MERCHANT -> MerchantScreen(
+                        Modifier.padding(padding), bills, activeBill, currentToken, busy, { runAction(it) },
+                        { bill -> activeBill = bill; selectedTab = AppTab.ACCOUNT }, { refresh(currentToken) },
+                        profile?.walletAddress.orEmpty(), { bill -> runEscrowAction(bill.id, "settle") }, ::linkWallet,
+                    )
                 }
             }
         }
@@ -301,8 +428,10 @@ private fun AuthScreen(busy: Boolean, error: String?, onSubmit: (Boolean, String
 @Composable
 private fun AccountScreen(
     modifier: Modifier, bill: Bill?, groups: List<FriendGroup>, selectedGroupId: String, token: String, busy: Boolean,
+    profile: Person?,
     onGroup: (String) -> Unit, onRefresh: () -> Unit, onSplitEqual: (List<String>) -> Unit,
     onSplitItems: (List<String>, JSONArray) -> Unit, onPaymentTab: () -> Unit,
+    onWalletConnect: () -> Unit, onScan: () -> Unit,
 ) {
     var picked by remember(bill?.id, selectedGroupId) { mutableStateOf(emptySet<String>()) }
     var showAssignments by remember { mutableStateOf(false) }
@@ -310,6 +439,10 @@ private fun AccountScreen(
     LaunchedEffect(group?.id, bill?.id) { picked = group?.members?.map { it.id }?.toSet().orEmpty() }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         ScreenTitle("Hesap", "Adisyon ve kişi payları sunucuda saklanır.")
+        WalletCard(profile?.walletAddress.orEmpty(), onWalletConnect)
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onScan, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("QR kod okut") }
+        Spacer(Modifier.height(10.dp))
         if (bill == null) {
             InfoCard("Henüz adisyon yok", "İşletme sekmesinden adisyon oluşturabilir ya da işletmenin QR kodunu okutabilirsin.")
             Spacer(Modifier.height(12.dp)); Button(onClick = onRefresh) { Text("Yenile") }
@@ -344,11 +477,25 @@ private fun AccountScreen(
                 }
             }
             Spacer(Modifier.height(10.dp))
-            InfoCard("Ödeme altyapısı kurulumu bekliyor", "Paylar ve talepler API'de kayıtlı. Phantom imza doğrulaması ve escrow programı devreye alınmadan para transferi başlatılmaz.")
+            InfoCard("Devnet test ağı", "Ödemeler gerçek para değildir. Phantom cüzdanlarında Devnet SOL ve test USDC olmalı; escrow ödemeleri için allset-chain programı Devnet'e deploy edilmelidir.")
             Spacer(Modifier.height(10.dp)); TextButton(onClick = onPaymentTab) { Text("Ödeme taleplerine git →") }
         }
     }
     if (showAssignments && bill != null) ItemAssignmentsDialog(bill, group?.members.orEmpty().filter { it.id in picked }, onDismiss = { showAssignments = false }, onSubmit = { assignments -> showAssignments = false; onSplitItems(picked.toList(), assignments) })
+}
+
+@Composable
+private fun WalletCard(walletAddress: String, onConnect: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(15.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Phantom cüzdanı", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(if (walletAddress.isBlank()) "Cüzdan bağlanmadı" else "${walletAddress.take(6)}…${walletAddress.takeLast(5)} · Devnet",
+                    color = if (walletAddress.isBlank()) Muted else Forest, fontSize = 11.sp)
+            }
+            OutlinedButton(onClick = onConnect) { Text(if (walletAddress.isBlank()) "Bağla" else "Yenile") }
+        }
+    }
 }
 
 @Composable
@@ -405,9 +552,13 @@ private fun AssignmentPicker(key: String, label: String, assignments: MutableMap
 }
 
 @Composable
-private fun GroupsScreen(modifier: Modifier, groups: List<FriendGroup>, token: String, busy: Boolean, launch: (suspend () -> Unit) -> Unit, refresh: suspend () -> Unit) {
+private fun GroupsScreen(
+    modifier: Modifier, groups: List<FriendGroup>, token: String, busy: Boolean, currentUserId: String,
+    onRemoveMember: (FriendGroup, Person) -> Unit, launch: (suspend () -> Unit) -> Unit, refresh: suspend () -> Unit,
+) {
     var createOpen by remember { mutableStateOf(false) }
     var inviteGroup by remember { mutableStateOf<FriendGroup?>(null) }
+    var pendingRemoval by remember { mutableStateOf<Pair<FriendGroup, Person>?>(null) }
     Column(modifier.fillMaxSize().padding(16.dp)) {
         ScreenTitle("Gruplarım", "Kayıtlı kişilerle yeni hesap başlat.")
         if (groups.isEmpty()) InfoCard("Grup bulunamadı", "Arkadaş grubu oluşturup kayıtlı kişileri e-posta ile ekle.")
@@ -417,7 +568,12 @@ private fun GroupsScreen(modifier: Modifier, groups: List<FriendGroup>, token: S
                     Column(Modifier.fillMaxWidth().padding(15.dp)) {
                         Text(group.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         Text("${group.members.size} üye", color = Muted, fontSize = 12.sp)
-                        group.members.forEach { Text("• ${it.name}  ${it.email}", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }
+                        group.members.forEach { person ->
+                            Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("${person.name}  ${person.email}", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                if (currentUserId == group.ownerId && person.id != currentUserId) TextButton(onClick = { pendingRemoval = group to person }) { Text("Kaldır", color = Color(0xFFAD493F)) }
+                            }
+                        }
                         TextButton(onClick = { inviteGroup = group }) { Text("＋ Üye ekle") }
                     }
                 }
@@ -433,19 +589,54 @@ private fun GroupsScreen(modifier: Modifier, groups: List<FriendGroup>, token: S
         inviteGroup = null
         launch { withContext(Dispatchers.IO) { Api.request("/api/groups/${group.id}/members", "POST", token, JSONObject().put("email", email)) }; refresh() }
     } }
+    pendingRemoval?.let { (group, person) ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            title = { Text("Grup üyesini kaldır") },
+            text = { Text("${person.name} kişisini ${group.name} grubundan çıkarmak istiyor musun?") },
+            confirmButton = { Button(onClick = { pendingRemoval = null; onRemoveMember(group, person) }) { Text("Kaldır") } },
+            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("Vazgeç") } },
+        )
+    }
 }
 
 @Composable
-private fun MerchantScreen(modifier: Modifier, bills: List<Bill>, activeBill: Bill?, token: String, busy: Boolean, launch: (suspend () -> Unit) -> Unit, onOpen: (Bill) -> Unit, refresh: suspend () -> Unit) {
+private fun MerchantScreen(
+    modifier: Modifier, bills: List<Bill>, activeBill: Bill?, token: String, busy: Boolean,
+    launch: (suspend () -> Unit) -> Unit, onOpen: (Bill) -> Unit, refresh: suspend () -> Unit,
+    walletAddress: String, onSettle: (Bill) -> Unit, onWalletConnect: () -> Unit,
+) {
     var createOpen by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize().padding(16.dp)) {
-        ScreenTitle("İşletme", "Adisyon oluştur ve QR kodunu göster.")
+        ScreenTitle("İşletme", "Adisyon, QR ve zincirdeki ödeme durumu.")
+        WalletCard(walletAddress, onWalletConnect)
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { launch { refresh() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Ödeme durumlarını yenile") }
+        Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(bills, key = { it.id }) { bill ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp), modifier = Modifier.clickable { onOpen(bill) }) {
-                    Row(Modifier.fillMaxWidth().padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) { Text(bill.merchant, color = Ink, fontWeight = FontWeight.Bold); Text("${bill.code} · ${bill.items.size} ürün", color = Muted, fontSize = 11.sp) }
-                        Text(moneyMinor(bill.totalMinor), color = Forest, fontWeight = FontWeight.Bold)
+                    Column(Modifier.fillMaxWidth().padding(15.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { Text(bill.merchant, color = Ink, fontWeight = FontWeight.Bold); Text("${bill.code} · ${bill.items.size} ürün", color = Muted, fontSize = 11.sp) }
+                            Text(moneyMinor(bill.totalMinor), color = Forest, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text("Ödenen ${moneyMinor(bill.paidMinor)} · Kalan ${moneyMinor((bill.totalMinor - bill.paidMinor).coerceAtLeast(0))}", color = Ink, fontSize = 12.sp)
+                        Text("Durum: ${bill.chainStatus.ifBlank { if (bill.requestsCreated) "Ödeme bekliyor" else "Bölüştürme bekliyor" }} · Süre: ${timeLeft(bill.expiresAt)}", color = Muted, fontSize = 11.sp)
+                        if (bill.participants.isNotEmpty()) {
+                            Spacer(Modifier.height(5.dp))
+                            bill.participants.forEach { participant ->
+                                Text("${participant.name}: ${moneyMinor(participant.amountMinor)} · ${participantStatus(participant.status)}", color = Muted, fontSize = 11.sp)
+                            }
+                        }
+                        if (bill.chainStatus == "funded") {
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = { onSettle(bill) }, enabled = !busy && walletAddress.isNotBlank() && walletAddress == bill.merchantWallet, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (walletAddress == bill.merchantWallet) "Tutarı işletme cüzdanına aktar" else "İşletme Phantom cüzdanı gerekli")
+                            }
+                        }
+                        if (bill.chainStatus == "settled") Text("Devnet USDC işletme cüzdanına aktarıldı.", color = Forest, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                 }
             }
@@ -492,24 +683,51 @@ private fun QrImage(payload: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun PaymentsScreen(modifier: Modifier, requests: List<PaymentRequest>, token: String) {
+private fun PaymentsScreen(
+    modifier: Modifier, requests: List<PaymentRequest>, token: String, walletAddress: String, busy: Boolean,
+    onPay: (PaymentRequest) -> Unit, onRefund: (PaymentRequest) -> Unit, onRefresh: () -> Unit,
+) {
     Column(modifier.fillMaxSize().padding(16.dp)) {
-        ScreenTitle("Ödeme talepleri", "Sana ayrılan tutarlar ve adisyonlar.")
+        ScreenTitle("Ödeme talepleri", "Devnet test USDC ile öde; cüzdan her işlemi ayrıca onaylar.")
+        OutlinedButton(onClick = onRefresh, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Ödemeleri yenile") }
+        Spacer(Modifier.height(10.dp))
         if (requests.isEmpty()) InfoCard("Bekleyen talep yok", "Bir arkadaşın adisyonu bölüştürdüğünde ödeme talebin burada görünür.")
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(requests, key = { it.id }) { request ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.fillMaxWidth().padding(15.dp)) {
                         Text(request.merchant, color = Ink, fontWeight = FontWeight.Bold)
-                        Text(request.code, color = Muted, fontSize = 11.sp)
+                        Text("Adisyon ${request.code}", color = Muted, fontSize = 11.sp)
+                        if (request.items.isNotEmpty()) {
+                            Spacer(Modifier.height(7.dp))
+                            Text("Sana atanan ürünler", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            request.items.forEach { item ->
+                                Text("${item.name} × ${item.quantity} · ${moneyMinor(item.totalMinor)}", color = Muted, fontSize = 11.sp)
+                            }
+                        }
                         Spacer(Modifier.height(8.dp)); Text(moneyMinor(request.amountMinor), color = Forest, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                        Text(if (request.status == "pending") "Ödeme bekliyor" else request.status, color = Muted, fontSize = 11.sp)
+                        val expired = System.currentTimeMillis() / 1000 >= request.expiresAt
+                        Text(when (request.status) { "paid" -> "Zincirde ödendi"; "refunded" -> "İade edildi"; else -> if (expired) "Süre doldu" else "Ödeme bekliyor · ${timeLeft(request.expiresAt)}" }, color = Muted, fontSize = 11.sp)
+                        if (request.status == "pending" && !expired && request.billStatus !in listOf("settled", "refunded")) {
+                            Spacer(Modifier.height(8.dp))
+                            if (walletAddress.isBlank()) Text("Ödeme için önce Hesap sekmesinden Phantom cüzdanını bağla.", color = Muted, fontSize = 11.sp)
+                            Button(onClick = { onPay(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Devnet USDC ile öde") }
+                        }
+                        if (request.status == "paid" && expired && request.billStatus in listOf("refunding", "open")) {
+                            Spacer(Modifier.height(8.dp))
+                            Button(onClick = { onRefund(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Devnet USDC iadesini al") }
+                        }
                     }
                 }
             }
-            if (requests.isNotEmpty()) item { InfoCard("Transfer kullanıma hazır değil", "Cüzdan ve Devnet escrow programı sunucuya bağlanana kadar bu talepler kayıtlı kalır; bu ekrandan para çekilmez.") }
+            if (requests.isNotEmpty()) item { InfoCard("Test ağı", "Bu ekrandaki USDC gerçek para değildir. Her transfer Phantom onayı ister; cüzdanında test USDC ve işlem ücreti için Devnet SOL bulunmalı.") }
         }
     }
+}
+
+private fun timeLeft(expiresAt: Long): String {
+    val seconds = (expiresAt - System.currentTimeMillis() / 1000).coerceAtLeast(0)
+    return "%02d:%02d".format(seconds / 60, seconds % 60)
 }
 
 @Composable
@@ -533,7 +751,7 @@ private fun NewBillDialog(onDismiss: () -> Unit, onCreate: (String, String, Stri
             OutlinedTextField(table, { table = it }, label = { Text("Masa (isteğe bağlı)") }, singleLine = true)
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(lines, { lines = it }, label = { Text("Ürünler") }, placeholder = { Text("Kahve | 2 | 75,00\nPasta | 1 | 120,00") }, minLines = 4)
-            Text("Her satıra ürün adı | adet | birim fiyatı (TL) yaz.", color = Muted, fontSize = 10.sp)
+            Text("Her satıra ürün | adet | TL fiyatı yaz. Devnet'te aynı rakam test USDC olur.", color = Muted, fontSize = 10.sp)
             if (error != null) Text(error!!, color = Color(0xFFAD493F), fontSize = 11.sp)
         }
     }, confirmButton = { Button(onClick = { try { parseBillLines(lines); if (merchant.isBlank()) error = "İşletme adını yaz." else { error = null; onCreate(merchant.trim(),location.trim(),table.trim(),lines) } } catch (e: Exception) { error = e.message } }) { Text("Adisyonu kaydet") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç") } })
@@ -563,23 +781,39 @@ private fun SectionLabel(title: String, trailing: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(title, color = Ink, fontWeight = FontWeight.Bold); Text(trailing, color = Forest, fontWeight = FontWeight.Bold) }
 }
 
-private fun JSONObject.toPerson() = Person(getString("id"), optString("name"), optString("email"))
+private fun JSONObject.toPerson() = Person(getString("id"), optString("name"), optString("email"), optString("walletAddress").takeUnless { it == "null" }.orEmpty())
 private fun JSONObject.toGroup(): FriendGroup {
     val list = optJSONArray("members") ?: JSONArray()
-    return FriendGroup(getString("id"), optString("name"), (0 until list.length()).map { list.getJSONObject(it).toPerson() })
+    return FriendGroup(getString("id"), optString("name"), optString("ownerId"), (0 until list.length()).map { list.getJSONObject(it).toPerson() })
 }
 private fun JSONObject.toBill(): Bill {
     val rawItems = optJSONArray("items") ?: JSONArray()
     val rawPeople = optJSONArray("participants") ?: JSONArray()
     return Bill(
-        getString("id"), optString("code"), optString("merchantName"), optString("merchantLocation"), optString("tableLabel"),
-        optString("status"), optLong("totalMinor"), optLong("paidMinor"), optBoolean("requestsCreated"),
-        (0 until rawItems.length()).map { rawItems.getJSONObject(it).let { item -> BillItem(item.getString("id"), item.getString("name"), item.getInt("quantity"), item.getLong("unitPriceMinor")) } },
-        (0 until rawPeople.length()).map { rawPeople.getJSONObject(it).let { p -> BillParticipant(p.getString("userId"), p.getString("name"), p.getLong("amountMinor"), p.optString("status")) } },
-        optLong("expiresAt"),
+        id = getString("id"), code = optString("code"), merchant = optString("merchantName"),
+        location = optString("merchantLocation"), table = optString("tableLabel"), status = optString("status"),
+        totalMinor = optLong("totalMinor"), paidMinor = optLong("paidMinor"), requestsCreated = optBoolean("requestsCreated"),
+        items = (0 until rawItems.length()).map { rawItems.getJSONObject(it).let { item -> BillItem(item.getString("id"), item.getString("name"), item.getInt("quantity"), item.getLong("unitPriceMinor")) } },
+        participants = (0 until rawPeople.length()).map { rawPeople.getJSONObject(it).let { p -> BillParticipant(p.getString("userId"), p.getString("name"), p.getLong("amountMinor"), p.optString("status"), p.optString("walletAddress").takeUnless { it == "null" }.orEmpty()) } },
+        expiresAt = optLong("expiresAt"), merchantWallet = optString("merchantWallet").takeUnless { it == "null" }.orEmpty(),
+        escrowAddress = optString("escrowAddress").takeUnless { it == "null" }.orEmpty(), chainStatus = optString("chainStatus").takeUnless { it == "null" }.orEmpty(),
     )
 }
-private fun JSONObject.toPaymentRequest() = PaymentRequest(getString("id"), optString("merchantName"), optString("billCode"), optLong("amountMinor"), optString("status"))
+private fun JSONObject.toPaymentRequest() = PaymentRequest(
+    id = getString("id"), billId = optString("billId"), merchant = optString("merchantName"),
+    code = optString("billCode"), amountMinor = optLong("amountMinor"), status = optString("status"),
+    expiresAt = optLong("expiresAt"), billStatus = optString("billStatus"),
+    items = (optJSONArray("items") ?: JSONArray()).let { list ->
+        (0 until list.length()).map { list.getJSONObject(it).let { item -> PaymentAssignedItem(item.getString("name"), item.getInt("quantity"), item.getLong("totalMinor")) } }
+    },
+)
+
+private fun participantStatus(status: String): String = when (status) {
+    "paid" -> "ödendi"
+    "refunded" -> "iade edildi"
+    "pending" -> "ödeme bekliyor"
+    else -> status
+}
 
 private fun parseBillLines(raw: String): JSONArray {
     val result = JSONArray()
@@ -595,4 +829,4 @@ private fun parseBillLines(raw: String): JSONArray {
     return result
 }
 
-private fun moneyMinor(minor: Long): String = "₺" + "%.2f".format(java.util.Locale("tr", "TR"), minor / 100.0)
+private fun moneyMinor(minor: Long): String = "₺" + "%.2f".format(java.util.Locale.forLanguageTag("tr-TR"), minor / 100.0)

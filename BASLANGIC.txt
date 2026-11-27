@@ -1,0 +1,25 @@
+ALLSET PROJESINI AÇMA
+
+Bu klasör Android mobil uygulamasını, sunucu yazılımını ve Solana programının kaynak kodunu içerir.
+
+ANDROID STUDIO'DA AÇMA
+1. Android Studio'yu aç.
+2. File > Open seç.
+3. Bu klasördeki allset-android klasörünü seç.
+4. Gradle eşitlemesinin bitmesini bekle. İlk açılışta Android Studio gerekli araçları indirip kurmayı isteyebilir.
+5. Bir Android emülatörü seçip üstteki yeşil Run düğmesine bas.
+
+UYGULAMANIN SUNUCUSUNU BAŞLATMA
+1. allset-backend klasöründeki start.command dosyasına çift tıkla.
+2. Açılan Terminal penceresini uygulamayı kullandığın sürece açık bırak.
+3. Uygulamayı emülatörde çalıştır. Emülatör sunucuya otomatik bağlanır.
+
+FİZİKSEL ANDROID TELEFON
+Telefon ve bilgisayar aynı Wi-Fi ağına bağlı olmalı. Android Studio'daki allset-android/local.properties dosyasına mevcut satırları silmeden şu satırı ekle:
+allsetApiBaseUrl=http://BILGISAYARIN_YEREL_IP_ADRESI:8787
+
+TELEFONDA KULLANMA
+Phantom uygulaması Android telefona ayrıca kurulmalı. Cüzdan ve zincir özellikleri Solana Devnet test ağı içindir; test SOL ve test USDC gerekir.
+
+ÖNEMLİ DURUM
+Solana escrow programının kaynak kodu projededir ancak Devnet'e henüz dağıtılmamıştır. Canlı zincir üzerinde ödeme ve iade, program dağıtılıp ALLSET_PROGRAM_ID ayarlandıktan sonra çalışır. Ayrıntılı adımlar allset-chain/README.md dosyasındadır.

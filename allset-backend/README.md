@@ -1,32 +1,34 @@
-# AllSet API ve veritabanı
+# AllSet Backend
 
-Bu servis kayıtlı kullanıcıları, grupları, adisyonları, ürünleri, ürün atamalarını ve kişiye özel ödeme taleplerini kalıcı olarak saklar. Python 3 ile gelir; ayrıca paket indirmek gerekmez. Veriler `data/allset.sqlite3` dosyasında tutulur.
+Python API, SQLite persistence, signed wallet linking, and Devnet transaction coordination.
 
-## Bilgisayarda başlatma
+## Local run
 
-Mac'te `start.command` dosyasına çift tıkla. İlk açılışta macOS, Terminal'in açılmasını isteyebilir. Pencere açık kaldığı sürece Android emülatörü `http://10.0.2.2:8787` üzerinden servise bağlanır. Kapatmak için Terminal penceresinde `Control+C` kullan.
+On macOS, double-click `start.command`. The first run creates a local virtual environment and installs `requirements.txt`. Leave the Terminal window open. The API listens on port `8787`; its database is created in `data/`.
 
-Android telefon emülatör yerine kullanılacaksa, `app/src/main/java/com/allset/mobile/Api.kt` içindeki `BASE_URL` değerini Mac'in yerel ağ adresiyle değiştir; telefon ve Mac aynı Wi‑Fi'da olmalı.
+The Android emulator uses `http://10.0.2.2:8787`. A physical Android device must use the Mac's local network address and the same Wi-Fi. Local HTTP is for development only; public hosting must use HTTPS.
 
-## Uygulama akışı
+## Devnet wallet and escrow
 
-1. Hesap oluştur veya giriş yap. Şifreler salt ile PBKDF2-HMAC-SHA256 kullanılarak saklanır; oturum anahtarı uygulamada tutulur.
-2. Grup oluştur, uygulamada kayıtlı arkadaşları e-posta adresleriyle ekle.
-3. İşletme sekmesinden adisyon aç. Ürün adı, adet ve birim fiyat kuruş cinsinden veritabanına yazılır; adisyon QR içeriği `allset://bill/KOD` olur.
-4. Grup üyelerini seçip eşit veya ürün/adet bazlı bölüştür. Sunucu toplamı tekrar hesaplar ve ödeme talepleri oluşunca payları kilitler.
-5. Başka telefonun QR okuyucusu bağlantıyı açarsa AllSet, herkese açık adisyon özetini getirir.
+The backend is locked to Solana Devnet and Circle's Devnet USDC mint (`4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`). It prepares unsigned transactions; the participant's wallet signs each transaction. The API verifies the confirmed transaction and reads the escrow account before updating payment status. It never stores a wallet seed phrase or private key.
 
-## API
+Copy `.env.example` to `.env` to configure the API. The on-chain program ID in the example is a source placeholder until `allset-chain` is built and deployed. Set `ALLSET_PROGRAM_ID` to the actual deployed address before connecting wallets. `ALLSET_SOLANA_RPC_URL` must remain a Devnet RPC endpoint for this release.
 
-- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/me`
-- `GET /api/groups`, `POST /api/groups`, `POST|DELETE /api/groups/{id}/members`
-- `GET|POST /api/bills`, `GET /api/bills/{id}`, `POST /api/bills/{id}/split`
-- `GET /api/payments/requests`, `GET /public/bills/{code}`, `GET /health`
+Amounts entered in the app are treated as Devnet USDC at a demo 1:1 numeric rate (for example, 125.00 entered in the form becomes 125 test USDC). This is test-token behavior, not a currency conversion or real-money payment.
 
-Özel uç noktalar `Authorization: Bearer <token>` ister. Tutarlar tam sayı kuruş olarak gönderilir. Ödeme/transfer uç noktası özellikle sunulmamıştır: para hareketini gerçek kılmak için Phantom imza doğrulaması, Devnet USDC mint adresi ve Solana'ya deploy edilmiş escrow programı gerekir. Uygulama, bu parçalar kurulmadan kullanıcıya sahte “ödendi”, “iade edildi” ya da “işletmeye aktarıldı” durumu göstermez.
+## API additions
 
-## Kalıcı veriler
+- POST /api/wallet/challenge and POST /api/wallet create and verify a one-time Ed25519 wallet signature.
+- GET /api/payments/requests returns each user's assigned items as well as their share.
+- POST /api/solana/broadcast sends a Phantom-signed Devnet transaction to Solana.
+- `GET /api/bills/{id}/escrow` reads on-chain escrow status.
+- `POST /api/bills/{id}/escrow/initialize|deposit|settle|refund` prepares an unsigned Devnet transaction.
+- `POST /api/bills/{id}/escrow/confirm` verifies a wallet-submitted transaction and syncs the account status into SQLite.
 
-Şema servis ilk açıldığında oluşturulur. Yedek almak için servisi kapatıp `data/allset.sqlite3` dosyasını kopyala. `ALLSET_DB_PATH` ile başka veritabanı dosyası seçilebilir; `ALLSET_HOST` ve `ALLSET_PORT` ile dinleme adresi ve port değiştirilebilir.
+Expired, partially funded escrows allow each payer to sign a one-time refund transaction. Fully funded escrows can only settle the exact total to the merchant address fixed at initialization.
 
-Bu yerel kurulum telefondaki uygulamayı aynı bilgisayardaki API'ye bağlar. Her yerden erişilen bir hizmet olması için servisin ve veritabanının bir sunucuya dağıtılması, Android tarafında da HTTPS adresinin ayarlanması gerekir.
+The Android app refreshes payment state every 15 seconds and also offers a manual refresh button.
+
+## Public hosting
+
+Do not expose the development HTTP server directly to the internet. A hosted instance needs HTTPS, persistent storage for the database, backups, a Devnet RPC endpoint, and a matching `ALLSET_PROGRAM_ID`. Set `allsetApiBaseUrl` in `allset-android/local.properties` to that HTTPS address, then rebuild the Android app. For local Android emulators the default remains `http://10.0.2.2:8787`.

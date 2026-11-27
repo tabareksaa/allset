@@ -1,4 +1,8 @@
-# This repository contains the native Android app and its API only.
+# Generated share package; the canonical source lives in the folders below.
+AllSet-Projesi/
+AllSet-Projesi.zip
+
+# This repository contains the Android app, API, and Solana program.
 allset-mvp/
 
 # Local account and runtime data must stay on this computer.
@@ -6,6 +10,15 @@ allset-backend/data/
 allset-backend/__pycache__/
 allset-backend/*.py[cod]
 allset-backend/.env
+
+# Solana build output and program keypairs.
+allset-chain/target/
+allset-chain/.anchor/
+allset-chain/test-ledger/
+
+# Optional locally built APKs.
+*.apk
+*.aab
 
 # Android Studio local settings and generated output.
 allset-android/local.properties
