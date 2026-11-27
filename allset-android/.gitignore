@@ -1,0 +1,27 @@
+# Local Android SDK path
+local.properties
+
+# Gradle and Android build output
+.gradle/
+**/build/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Android Studio and IntelliJ project state
+.idea/
+*.iml
+
+# macOS files
+.DS_Store
+
+# Signing keys and local configuration
+*.jks
+*.keystore
+key.properties
+google-services.json
+
+# Generated Android packages
+*.apk
+*.aab

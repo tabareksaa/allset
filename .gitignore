@@ -1,0 +1,24 @@
+# This repository contains the native Android app and its API only.
+allset-mvp/
+
+# Local account and runtime data must stay on this computer.
+allset-backend/data/
+allset-backend/__pycache__/
+allset-backend/*.py[cod]
+allset-backend/.env
+
+# Android Studio local settings and generated output.
+allset-android/local.properties
+allset-android/.idea/
+allset-android/.gradle/
+allset-android/.kotlin/
+allset-android/**/build/
+allset-android/captures/
+allset-android/.externalNativeBuild/
+allset-android/.cxx/
+allset-android/*.iml
+allset-android/*.apk
+allset-android/*.aab
+
+# macOS metadata.
+.DS_Store
