@@ -54,11 +54,11 @@ internal class PhantomWalletClient(private val activity: Activity) {
         val response = openPhantom(link)
         rejectIfError(response)
         val phantomKey = base58Decode(response.getQueryParameter("phantom_encryption_public_key")
-            ?: throw IllegalStateException("Phantom şifreleme anahtarını göndermedi."))
+            ?: throw IllegalStateException("Phantom did not provide an encryption key."))
         val nonce = base58Decode(response.getQueryParameter("nonce")
-            ?: throw IllegalStateException("Phantom bağlantı doğrulamasını tamamlamadı."))
+            ?: throw IllegalStateException("Phantom did not complete the connection handshake."))
         val encrypted = base58Decode(response.getQueryParameter("data")
-            ?: throw IllegalStateException("Phantom bağlantı yanıtı eksik."))
+            ?: throw IllegalStateException("The Phantom connection response is incomplete."))
         val clear = decrypt(encrypted, nonce, phantomKey, appKeyPair.secretKey)
         val body = JSONObject(clear)
         val address = body.getString("public_key")
@@ -95,7 +95,7 @@ internal class PhantomWalletClient(private val activity: Activity) {
             val connected = connect()
             if (connected != expectedAddress) {
                 session = null
-                throw IllegalStateException("Phantom’da bağlı olan cüzdan AllSet hesabındaki cüzdanla aynı değil. Doğru cüzdanı bağla.")
+                throw IllegalStateException("The wallet connected in Phantom does not match the wallet linked to your AllSet account. Connect the correct wallet.")
             }
         }
         return checkNotNull(session)
@@ -105,7 +105,7 @@ internal class PhantomWalletClient(private val activity: Activity) {
         val nonce = ByteArray(TweetNaclFast.Box.nonceLength).also(random::nextBytes)
         val box = TweetNaclFast.Box(current.phantomEncryptionKey, current.appKeyPair.secretKey)
         val encrypted = box.box(payload.toString().toByteArray(Charsets.UTF_8), nonce)
-            ?: throw IllegalStateException("Phantom isteği şifrelenemedi.")
+            ?: throw IllegalStateException("The request could not be encrypted for Phantom.")
         val link = Uri.parse("https://phantom.com/ul/v1/$method").buildUpon()
             .appendQueryParameter("dapp_encryption_public_key", base58Encode(current.appKeyPair.publicKey))
             .appendQueryParameter("nonce", base58Encode(nonce))
@@ -115,9 +115,9 @@ internal class PhantomWalletClient(private val activity: Activity) {
         val response = openPhantom(link)
         rejectIfError(response)
         val responseNonce = base58Decode(response.getQueryParameter("nonce")
-            ?: throw IllegalStateException("Phantom imza yanıtında nonce eksik."))
+            ?: throw IllegalStateException("The Phantom signature response is missing its nonce."))
         val responseData = base58Decode(response.getQueryParameter("data")
-            ?: throw IllegalStateException("Phantom imza yanıtı eksik."))
+            ?: throw IllegalStateException("The Phantom signature response is incomplete."))
         return decrypt(responseData, responseNonce, current.phantomEncryptionKey, current.appKeyPair.secretKey)
     }
 
@@ -127,7 +127,7 @@ internal class PhantomWalletClient(private val activity: Activity) {
             try {
                 activity.startActivity(Intent(Intent.ACTION_VIEW, link))
             } catch (error: Exception) {
-                throw IllegalStateException("Phantom açılamadı. Telefona Phantom uygulamasını yükle ve tekrar dene.", error)
+                throw IllegalStateException("Could not open Phantom. Install the Phantom app on your phone and try again.", error)
             }
         }
         return PhantomRedirects.next()
@@ -135,13 +135,12 @@ internal class PhantomWalletClient(private val activity: Activity) {
 
     private fun rejectIfError(uri: Uri) {
         val code = uri.getQueryParameter("errorCode") ?: return
-        val message = uri.getQueryParameter("errorMessage")
-        throw IllegalStateException(message?.takeIf { it.isNotBlank() } ?: "Phantom isteği reddetti ($code).")
+        throw IllegalStateException("Phantom rejected the request ($code).")
     }
 
     private fun decrypt(ciphertext: ByteArray, nonce: ByteArray, peerKey: ByteArray, secretKey: ByteArray): String {
         val clear = TweetNaclFast.Box(peerKey, secretKey).open(ciphertext, nonce)
-            ?: throw IllegalStateException("Phantom yanıtının şifresi doğrulanamadı.")
+            ?: throw IllegalStateException("The Phantom response could not be decrypted.")
         return clear.toString(Charsets.UTF_8)
     }
 
@@ -165,13 +164,13 @@ internal class PhantomWalletClient(private val activity: Activity) {
         }
 
         fun base58Decode(value: String): ByteArray {
-            require(value.isNotEmpty()) { "Base58 değeri boş." }
+            require(value.isNotEmpty()) { "Base58 value cannot be empty." }
             val zeroCount = value.takeWhile { it == '1' }.length
             var number = BigInteger.ZERO
             val radix = BigInteger.valueOf(58)
             value.forEach { character ->
                 val digit = BASE58_ALPHABET.indexOf(character)
-                require(digit >= 0) { "Base58 değeri geçersiz." }
+                require(digit >= 0) { "Invalid Base58 value." }
                 number = number.multiply(radix).add(BigInteger.valueOf(digit.toLong()))
             }
             val bytes = number.toByteArray().let { if (it.size > 1 && it[0] == 0.toByte()) it.copyOfRange(1, it.size) else it }

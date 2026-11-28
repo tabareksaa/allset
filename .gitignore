@@ -1,6 +1,11 @@
 # Generated share package; the canonical source lives in the folders below.
 AllSet-Projesi/
 AllSet-Projesi.zip
+AllSet-Ekip-Paketi/
+AllSet-Ekip-Paketi.zip
+AllSet-Uygulama-Ekranlari/
+AllSet-Uygulama-Ekranlari.zip
+hs_err_pid*.log
 
 # This repository contains the Android app, API, and Solana program.
 allset-mvp/

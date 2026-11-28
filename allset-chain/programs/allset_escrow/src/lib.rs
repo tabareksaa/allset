@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_interface::{self, Mint, TokenAccount, TokenInterface, TransferChecked};
 
-declare_id!("5vNQ9pD2DK3BUB4hEh8DnkSd3YQVj3vm3JW9gViLsr1y");
+declare_id!("Buqk5qPj7Es3VU8fXPdnJs13TeiRvE8XZnS5oDVLwo2S");
 
 const ESCROW_SEED: &[u8] = b"allset-escrow";
 const MAX_PARTICIPANTS: usize = 40;
@@ -64,7 +64,7 @@ pub mod allset_escrow {
 
         token_interface::transfer_checked(
             CpiContext::new(
-                ctx.accounts.token_program.to_account_info(),
+                ctx.accounts.token_program.key(),
                 TransferChecked {
                     from: ctx.accounts.source.to_account_info(),
                     mint: ctx.accounts.mint.to_account_info(),
@@ -95,7 +95,7 @@ pub mod allset_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, &bill_seed, &bump];
         token_interface::transfer_checked(
             CpiContext::new_with_signer(
-                ctx.accounts.token_program.to_account_info(),
+                ctx.accounts.token_program.key(),
                 TransferChecked {
                     from: ctx.accounts.vault.to_account_info(),
                     mint: ctx.accounts.mint.to_account_info(),
@@ -130,7 +130,7 @@ pub mod allset_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, &bill_seed, &bump];
         token_interface::transfer_checked(
             CpiContext::new_with_signer(
-                ctx.accounts.token_program.to_account_info(),
+                ctx.accounts.token_program.key(),
                 TransferChecked {
                     from: ctx.accounts.vault.to_account_info(),
                     mint: ctx.accounts.mint.to_account_info(),

@@ -70,6 +70,11 @@ def initialize() -> None:
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             joined_at INTEGER NOT NULL, PRIMARY KEY(group_id, user_id)
         );
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id), body TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS bills (
             id TEXT PRIMARY KEY, public_code TEXT NOT NULL UNIQUE,
             merchant_name TEXT NOT NULL, merchant_location TEXT NOT NULL DEFAULT '',
@@ -120,6 +125,7 @@ def initialize() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_bill_owner ON bills(owner_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_group_member_user ON group_members(user_id);
+        CREATE INDEX IF NOT EXISTS idx_chat_group_time ON chat_messages(group_id, created_at, id);
         CREATE INDEX IF NOT EXISTS idx_requests_user ON payment_requests(user_id, status);
         """)
         columns = {row[1] for row in db.execute("PRAGMA table_info(bills)")}
@@ -137,12 +143,12 @@ class ApiError(Exception):
 
 def clean_text(value: object, field: str, limit: int, *, required: bool = True) -> str:
     if not isinstance(value, str):
-        raise ApiError(400, f"{field} alanı metin olmalı.")
+        raise ApiError(400, f"{field} must be text.")
     value = value.strip()
     if required and not value:
-        raise ApiError(400, f"{field} boş bırakılamaz.")
+        raise ApiError(400, f"{field} cannot be empty.")
     if len(value) > limit:
-        raise ApiError(400, f"{field} en fazla {limit} karakter olabilir.")
+        raise ApiError(400, f"{field} cannot be longer than {limit} characters.")
     return value
 
 
@@ -178,13 +184,13 @@ class Handler(BaseHTTPRequestHandler):
     def body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         if length > MAX_BODY:
-            raise ApiError(413, "İstek çok büyük.")
+            raise ApiError(413, "Request is too large.")
         try:
             value = json.loads(self.rfile.read(length) or b"{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
-            raise ApiError(400, "Geçersiz JSON.")
+            raise ApiError(400, "Invalid JSON.")
         if not isinstance(value, dict):
-            raise ApiError(400, "İstek gövdesi JSON nesnesi olmalı.")
+            raise ApiError(400, "Request body must be a JSON object.")
         return value
 
     def do_OPTIONS(self):
@@ -213,6 +219,9 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/me" and method == "GET": return self.me(db, user)
                     if path == "/api/groups" and method == "GET": return self.list_groups(db, user)
                     if path == "/api/groups" and method == "POST": return self.create_group(db, user)
+                    match = re.fullmatch(r"/api/groups/([^/]+)/messages", path)
+                    if match and method == "GET": return self.list_chat_messages(db, user, match.group(1))
+                    if match and method == "POST": return self.create_chat_message(db, user, match.group(1))
                     match = re.fullmatch(r"/api/groups/([^/]+)/members", path)
                     if match and method == "POST": return self.add_group_member(db, user, match.group(1))
                     if match and method == "DELETE": return self.remove_group_member(db, user, match.group(1))
@@ -231,27 +240,27 @@ class Handler(BaseHTTPRequestHandler):
                     if match and method == "GET": return self.bill_detail(db, user, match.group(1))
                     match = re.fullmatch(r"/api/payments/requests", path)
                     if match and method == "GET": return self.my_requests(db, user)
-                    raise ApiError(404, "Bu adres bulunamadı.")
+                    raise ApiError(404, "This address was not found.")
                 if path.startswith("/public/bills/") and method == "GET":
                     return self.public_bill(db, path.removeprefix("/public/bills/"))
-                raise ApiError(404, "Bu adres bulunamadı.")
+                raise ApiError(404, "This address was not found.")
         except ApiError as e:
             self.send_json(e.status, {"error": e.message})
         except sqlite3.IntegrityError as e:
-            message = "Bu kayıt zaten mevcut ya da verilen bilgiler geçersiz."
-            if "users.email" in str(e): message = "Bu e-posta ile hesap zaten var."
+            message = "This record already exists or the submitted information is invalid."
+            if "users.email" in str(e): message = "An account with this email already exists."
             self.send_json(409, {"error": message})
         except Exception as e:
             print("API error:", repr(e))
-            self.send_json(500, {"error": "Sunucu hatası oluştu."})
+            self.send_json(500, {"error": "A server error occurred."})
 
     def require_user(self, db):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
-            raise ApiError(401, "Devam etmek için giriş yap.")
+            raise ApiError(401, "Sign in to continue.")
         token_hash = hashlib.sha256(auth[7:].encode()).hexdigest()
         row = db.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?", (token_hash, now())).fetchone()
-        if not row: raise ApiError(401, "Oturumun sona ermiş. Yeniden giriş yap.")
+        if not row: raise ApiError(401, "Your session has expired. Please sign in again.")
         return row
 
     def issue_session(self, db, user_id: str):
@@ -264,25 +273,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def register(self, db):
         data = self.body()
-        name = clean_text(data.get("name"), "Ad", 60)
-        email = clean_text(data.get("email"), "E-posta", 254).lower()
+        name = clean_text(data.get("name"), "Name", 60)
+        email = clean_text(data.get("email"), "Email", 254).lower()
         password = data.get("password")
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email): raise ApiError(400, "Geçerli bir e-posta yaz.")
-        if not isinstance(password, str) or len(password) < 10: raise ApiError(400, "Şifre en az 10 karakter olmalı.")
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email): raise ApiError(400, "Enter a valid email address.")
+        if not isinstance(password, str) or len(password) < 10: raise ApiError(400, "Password must be at least 10 characters.")
         uid, salt = str(uuid.uuid4()), secrets.token_bytes(16)
         digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 240_000).hex()
         db.execute("INSERT INTO users(id,name,email,password_salt,password_hash,created_at) VALUES(?,?,?,?,?,?)", (uid,name,email,salt.hex(),digest,now()))
         group_id = str(uuid.uuid4())
-        db.execute("INSERT INTO groups(id,name,owner_id,created_at) VALUES(?,?,?,?)", (group_id,"Arkadaşlarım",uid,now()))
+        db.execute("INSERT INTO groups(id,name,owner_id,created_at) VALUES(?,?,?,?)", (group_id,"My Friends",uid,now()))
         db.execute("INSERT INTO group_members(group_id,user_id,joined_at) VALUES(?,?,?)", (group_id,uid,now()))
         user = db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
         self.send_json(201,{"token":self.issue_session(db,uid),"user":self.user_payload(user),"defaultGroupId":group_id})
 
     def login(self, db):
-        data=self.body(); email=clean_text(data.get("email"),"E-posta",254).lower(); password=data.get("password")
+        data=self.body(); email=clean_text(data.get("email"),"Email",254).lower(); password=data.get("password")
         row=db.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
         if not row or not isinstance(password,str) or hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(row["password_salt"]),240_000).hex()!=row["password_hash"]:
-            raise ApiError(401,"E-posta veya şifre hatalı.")
+            raise ApiError(401,"Incorrect email or password.")
         self.send_json(200,{"token":self.issue_session(db,row["id"]),"user":self.user_payload(row)})
 
     def me(self,db,user): self.send_json(200,{"user":self.user_payload(user)})
@@ -298,51 +307,74 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200,{"groups":result})
 
     def create_group(self,db,user):
-        name=clean_text(self.body().get("name"),"Grup adı",60); gid=str(uuid.uuid4())
+        name=clean_text(self.body().get("name"),"Group name",60); gid=str(uuid.uuid4())
         db.execute("INSERT INTO groups(id,name,owner_id,created_at) VALUES(?,?,?,?)",(gid,name,user["id"],now()))
         db.execute("INSERT INTO group_members(group_id,user_id,joined_at) VALUES(?,?,?)",(gid,user["id"],now()))
         self.send_json(201,{"group":{"id":gid,"name":name,"ownerId":user["id"],"memberCount":1,"members":[self.user_payload(user)]}})
 
+    def require_group_member(self, db, user, gid):
+        member = db.execute("SELECT 1 FROM group_members WHERE group_id=? AND user_id=?", (gid, user["id"])).fetchone()
+        if not member:
+            raise ApiError(403, "You are not a member of this group.")
+
+    def list_chat_messages(self, db, user, gid):
+        self.require_group_member(db, user, gid)
+        rows = db.execute("""SELECT m.id,m.group_id,m.user_id,m.body,m.created_at,u.name sender_name
+            FROM chat_messages m JOIN users u ON u.id=m.user_id
+            WHERE m.group_id=? ORDER BY m.created_at DESC,m.rowid DESC LIMIT 200""", (gid,)).fetchall()
+        messages = [dict(row) for row in reversed(rows)]
+        self.send_json(200, {"messages": messages})
+
+    def create_chat_message(self, db, user, gid):
+        self.require_group_member(db, user, gid)
+        body = clean_text(self.body().get("body"), "Message", 2000)
+        message_id = str(uuid.uuid4())
+        created_at = now()
+        db.execute("INSERT INTO chat_messages(id,group_id,user_id,body,created_at) VALUES(?,?,?,?,?)",
+                   (message_id, gid, user["id"], body, created_at))
+        self.send_json(201, {"message": {"id": message_id, "group_id": gid, "user_id": user["id"],
+                                         "sender_name": user["name"], "body": body, "created_at": created_at}})
+
     def group_owner(self,db,user,gid):
         g=db.execute("SELECT * FROM groups WHERE id=?",(gid,)).fetchone()
-        if not g: raise ApiError(404,"Grup bulunamadı.")
-        if g["owner_id"]!=user["id"]: raise ApiError(403,"Bu grubu yalnızca oluşturan kişi düzenleyebilir.")
+        if not g: raise ApiError(404,"Group not found.")
+        if g["owner_id"]!=user["id"]: raise ApiError(403,"Only the group owner can manage this group.")
         return g
 
     def add_group_member(self,db,user,gid):
-        self.group_owner(db,user,gid); email=clean_text(self.body().get("email"),"E-posta",254).lower()
+        self.group_owner(db,user,gid); email=clean_text(self.body().get("email"),"Email",254).lower()
         target=db.execute("SELECT id,name,email,wallet_address FROM users WHERE email=?",(email,)).fetchone()
-        if not target: raise ApiError(404,"Bu e-posta ile kayıtlı hesap bulunamadı.")
+        if not target: raise ApiError(404,"No account is registered with this email address.")
         db.execute("INSERT OR IGNORE INTO group_members(group_id,user_id,joined_at) VALUES(?,?,?)",(gid,target["id"],now()))
         self.send_json(200,{"member":self.user_payload(target)})
 
     def remove_group_member(self,db,user,gid):
         self.group_owner(db,user,gid); target_id=self.body().get("userId")
-        if target_id==user["id"]: raise ApiError(400,"Grup sahibi kendisini çıkaramaz.")
+        if target_id==user["id"]: raise ApiError(400,"The group owner cannot remove themselves.")
         db.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?",(gid,target_id)); self.send_json(200,{"removed":True})
 
     def create_bill(self,db,user):
-        data=self.body(); merchant=clean_text(data.get("merchantName"),"İşletme adı",100)
-        location=clean_text(data.get("merchantLocation", ""),"Konum",120,required=False)
-        table=clean_text(data.get("tableLabel", ""),"Masa",40,required=False)
-        submitted_wallet=clean_text(data.get("merchantWallet", ""),"İşletme cüzdanı",64,required=False) or None
+        data=self.body(); merchant=clean_text(data.get("merchantName"),"Business name",100)
+        location=clean_text(data.get("merchantLocation", ""),"Location",120,required=False)
+        table=clean_text(data.get("tableLabel", ""),"Table",40,required=False)
+        submitted_wallet=clean_text(data.get("merchantWallet", ""),"Business wallet",64,required=False) or None
         if submitted_wallet and submitted_wallet != user["wallet_address"]:
-            raise ApiError(400,"İşletme cüzdanı, hesabına imzayla bağladığın cüzdan olmalı.")
+            raise ApiError(400,"The business wallet must match the wallet you linked to your account by signing.")
         wallet=user["wallet_address"]
         items=data.get("items")
-        if not isinstance(items,list) or not items or len(items)>100: raise ApiError(400,"Adisyona 1–100 ürün ekle.")
+        if not isinstance(items,list) or not items or len(items)>100: raise ApiError(400,"Add 1–100 items to the bill.")
         total=0; normalized=[]
         for item in items:
-            if not isinstance(item,dict): raise ApiError(400,"Ürün bilgisi geçersiz.")
-            title=clean_text(item.get("name"),"Ürün adı",100)
+            if not isinstance(item,dict): raise ApiError(400,"Invalid item details.")
+            title=clean_text(item.get("name"),"Item name",100)
             qty=item.get("quantity"); price=item.get("unitPriceMinor")
             if not isinstance(qty,int) or qty<1 or qty>500 or not isinstance(price,int) or price<0 or price>100_000_000:
-                raise ApiError(400,"Ürün adedi veya kuruş cinsinden fiyat geçersiz.")
+                raise ApiError(400,"Invalid item quantity or price in minor currency units.")
             total+=qty*price; normalized.append((str(uuid.uuid4()),title,qty,price))
-        if total<=0 or total>2_000_000_000: raise ApiError(400,"Adisyon toplamı geçersiz.")
+        if total<=0 or total>2_000_000_000: raise ApiError(400,"Invalid bill total.")
         bid=str(uuid.uuid4()); code=secrets.token_urlsafe(12).replace("-","").replace("_","")[:16].upper()
         expiry=data.get("expiresInMinutes",30)
-        if not isinstance(expiry,int) or not 5<=expiry<=240: raise ApiError(400,"Ödeme süresi 5–240 dakika olmalı.")
+        if not isinstance(expiry,int) or not 5<=expiry<=240: raise ApiError(400,"Payment time must be between 5 and 240 minutes.")
         db.execute("INSERT INTO bills(id,public_code,merchant_name,merchant_location,merchant_wallet,table_label,total_minor,owner_id,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(bid,code,merchant,location,wallet,table,total,user["id"],now(),now()+expiry*60))
         for iid,title,qty,price in normalized: db.execute("INSERT INTO bill_items(id,bill_id,name,quantity,unit_price_minor) VALUES(?,?,?,?,?)",(iid,bid,title,qty,price))
         self.send_json(201,{"bill":self.bill_payload(db,bid),"qrPayload":f"allset://bill/{code}"})
@@ -372,9 +404,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def bill_for_user(self,db,user,bid):
         b=db.execute("SELECT * FROM bills WHERE id=?",(bid,)).fetchone()
-        if not b: raise ApiError(404,"Adisyon bulunamadı.")
+        if not b: raise ApiError(404,"Bill not found.")
         participant=db.execute("SELECT 1 FROM bill_participants WHERE bill_id=? AND user_id=?",(bid,user["id"])).fetchone()
-        if b["owner_id"]!=user["id"] and not participant: raise ApiError(403,"Bu adisyonu görüntüleme iznin yok.")
+        if b["owner_id"]!=user["id"] and not participant: raise ApiError(403,"You do not have permission to view this bill.")
         return b
 
     def bill_detail(self,db,user,bid):
@@ -382,52 +414,52 @@ class Handler(BaseHTTPRequestHandler):
 
     def public_bill(self,db,code):
         row=db.execute("SELECT id FROM bills WHERE public_code=?",(code.upper(),)).fetchone()
-        if not row: raise ApiError(404,"Bu QR kodla eşleşen adisyon yok.")
+        if not row: raise ApiError(404,"No bill matches this QR code.")
         bill=self.bill_payload(db,row["id"])
         bill.pop("participants",None); bill.pop("assignments",None)
         self.send_json(200,{"bill":bill})
 
     def create_split(self,db,user,bid):
         data=self.body(); bill=db.execute("SELECT * FROM bills WHERE id=?",(bid,)).fetchone()
-        if not bill: raise ApiError(404,"Adisyon bulunamadı.")
-        if now() >= bill["expires_at"]: raise ApiError(409,"Bu adisyonun ödeme süresi dolmuş.")
-        if bill["status"]!="open" or bill["requests_created_at"]: raise ApiError(409,"Bu adisyonun ödeme talepleri kilitlenmiş.")
-        if bill["session_owner_id"] not in (None,user["id"]): raise ApiError(409,"Bu adisyon için başka biri ödeme oturumu başlatmış.")
+        if not bill: raise ApiError(404,"Bill not found.")
+        if now() >= bill["expires_at"]: raise ApiError(409,"The payment period for this bill has expired.")
+        if bill["status"]!="open" or bill["requests_created_at"]: raise ApiError(409,"Payment requests for this bill are locked.")
+        if bill["session_owner_id"] not in (None,user["id"]): raise ApiError(409,"Someone else has started a payment session for this bill.")
         mode=data.get("mode"); participant_ids=data.get("participantIds")
-        if mode not in ("equal","items") or not isinstance(participant_ids,list) or not participant_ids or len(set(participant_ids))!=len(participant_ids): raise ApiError(400,"Bölüştürme biçimi veya katılımcılar geçersiz.")
-        if len(participant_ids)>40: raise ApiError(400,"En fazla 40 kişi seçilebilir.")
+        if mode not in ("equal","items") or not isinstance(participant_ids,list) or not participant_ids or len(set(participant_ids))!=len(participant_ids): raise ApiError(400,"Invalid split method or participants.")
+        if len(participant_ids)>40: raise ApiError(400,"You can select up to 40 people.")
         placeholders=",".join("?" for _ in participant_ids)
         valid=db.execute(f"SELECT user_id FROM group_members WHERE user_id IN ({placeholders})",participant_ids).fetchall()
         valid_ids={r["user_id"] for r in valid}
-        if valid_ids!=set(participant_ids): raise ApiError(400,"Katılımcılardan biri kayıtlı kullanıcı değil.")
+        if valid_ids!=set(participant_ids): raise ApiError(400,"One of the participants is not a registered user.")
         group_check=db.execute("SELECT a.group_id FROM group_members a JOIN group_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id IN ("+placeholders+") GROUP BY a.group_id HAVING COUNT(DISTINCT b.user_id)=? LIMIT 1",(user["id"],*participant_ids,len(participant_ids))).fetchone()
-        if not group_check: raise ApiError(400,"Seçilen herkes aynı arkadaş grubunda olmalı.")
+        if not group_check: raise ApiError(400,"Everyone selected must belong to the same group.")
         items=db.execute("SELECT * FROM bill_items WHERE bill_id=? ORDER BY rowid",(bid,)).fetchall()
         assignments=data.get("assignments",[]); shares={uid:0 for uid in participant_ids}
         db.execute("BEGIN IMMEDIATE")
         try:
             current=db.execute("SELECT requests_created_at,session_owner_id,status FROM bills WHERE id=?",(bid,)).fetchone()
             if current["status"]!="open" or current["requests_created_at"] or current["session_owner_id"] not in (None,user["id"]):
-                raise ApiError(409,"Bu adisyon için başka biri ödeme oturumu başlatmış.")
+                raise ApiError(409,"Someone else has started a payment session for this bill.")
             db.execute("DELETE FROM item_assignments WHERE item_id IN (SELECT id FROM bill_items WHERE bill_id=?)",(bid,))
             if mode=="equal":
                 base,remainder=divmod(bill["total_minor"],len(participant_ids))
                 for index,uid in enumerate(participant_ids): shares[uid]=base+(1 if index<remainder else 0)
             else:
-                if not isinstance(assignments,list): raise ApiError(400,"Ürün atamaları geçersiz.")
+                if not isinstance(assignments,list): raise ApiError(400,"Invalid item assignments.")
                 by_key={}
                 for a in assignments:
-                    if not isinstance(a,dict): raise ApiError(400,"Ürün ataması geçersiz.")
+                    if not isinstance(a,dict): raise ApiError(400,"Invalid item assignment.")
                     key=(a.get("itemId"),a.get("unitIndex"))
-                    if key in by_key: raise ApiError(400,"Aynı ürün adedini iki kez atayamazsın.")
+                    if key in by_key: raise ApiError(400,"The same item unit cannot be assigned twice.")
                     by_key[key]=a.get("userId")
                 for item in items:
                     for unit in range(item["quantity"]):
                         owner=by_key.get((item["id"],unit))
-                        if owner not in shares: raise ApiError(400,"Her ürün adedini seçilmiş bir kişiye ata.")
+                        if owner not in shares: raise ApiError(400,"Assign every item unit to a selected person.")
                         shares[owner]+=item["unit_price_minor"]
                         db.execute("INSERT INTO item_assignments(item_id,unit_index,user_id) VALUES(?,?,?)",(item["id"],unit,owner))
-                if sum(shares.values())!=bill["total_minor"]: raise ApiError(400,"Kişi paylarının toplamı adisyonla eşleşmiyor.")
+                if sum(shares.values())!=bill["total_minor"]: raise ApiError(400,"The participants’ shares do not add up to the bill total.")
             db.execute("DELETE FROM bill_participants WHERE bill_id=?",(bid,))
             db.execute("DELETE FROM payment_requests WHERE bill_id=?",(bid,))
             for uid,amount in shares.items():
@@ -462,25 +494,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def broadcast_solana_transaction(self,db,user):
         data=self.body()
-        transaction=clean_text(data.get("transaction"),"İmzalı işlem",2000)
+        transaction=clean_text(data.get("transaction"),"Signed transaction",2000)
         try:
             raw=base64.b64decode(transaction,validate=True)
         except (ValueError,base64.binascii.Error) as exc:
-            raise ApiError(400,"İmzalı Solana işleminin Base64 biçimi geçersiz.") from exc
+            raise ApiError(400,"The signed Solana transaction has invalid Base64 encoding.") from exc
         if not 65<=len(raw)<=1232:
-            raise ApiError(400,"İmzalı Solana işleminin boyutu geçersiz.")
+            raise ApiError(400,"The signed Solana transaction has an invalid size.")
         chain=self._chain()
         try: signature=chain.broadcast_transaction(transaction)
         except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
         self.send_json(200,{"signature":signature,"submitted":True,"cluster":"devnet"})
 
     def link_wallet(self,db,user):
-        data=self.body(); address=clean_text(data.get("address"),"Cüzdan adresi",64)
-        challenge_id=clean_text(data.get("challengeId"),"Doğrulama isteği",64)
-        signature=clean_text(data.get("signature"),"Cüzdan imzası",100)
+        data=self.body(); address=clean_text(data.get("address"),"Wallet address",64)
+        challenge_id=clean_text(data.get("challengeId"),"Verification challenge",64)
+        signature=clean_text(data.get("signature"),"Wallet signature",100)
         challenge=db.execute("SELECT * FROM wallet_challenges WHERE id=? AND user_id=?",(challenge_id,user["id"])).fetchone()
         if not challenge or challenge["used_at"] is not None or challenge["expires_at"]<now() or challenge["wallet_address"]!=address:
-            raise ApiError(400,"Cüzdan doğrulama isteğinin süresi dolmuş. Yeniden dene.")
+            raise ApiError(400,"The wallet verification challenge expired. Please try again.")
         try:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
             public_key=decode_base58(address)
@@ -488,15 +520,15 @@ class Handler(BaseHTTPRequestHandler):
             if len(signature_bytes)!=64: raise ValueError("signature length")
             Ed25519PublicKey.from_public_bytes(public_key).verify(signature_bytes,challenge["message"].encode("utf-8"))
         except ImportError as exc:
-            raise ApiError(503,"Cüzdan doğrulama bileşenleri kurulu değil. start.command dosyasını yeniden çalıştır.") from exc
+            raise ApiError(503,"Wallet verification components are missing. Run start.command again.") from exc
         except Exception as exc:
-            raise ApiError(400,"Cüzdan imzası doğrulanamadı.") from exc
+            raise ApiError(400,"The wallet signature could not be verified.") from exc
         current=db.execute("SELECT wallet_address FROM users WHERE id=?",(user["id"],)).fetchone()["wallet_address"]
         if current and current!=address:
             active=db.execute("""SELECT 1 FROM payment_requests pr JOIN bills b ON b.id=pr.bill_id
                 WHERE pr.user_id=? AND pr.status IN ('pending','paid') AND b.status NOT IN ('settled','refunded') LIMIT 1""",(user["id"],)).fetchone()
             if not active: active=db.execute("SELECT 1 FROM bills WHERE owner_id=? AND merchant_wallet=? AND status NOT IN ('settled','refunded') LIMIT 1",(user["id"],current)).fetchone()
-            if active: raise ApiError(409,"Açık ödeme veya adisyon varken bağlı cüzdan değiştirilemez.")
+            if active: raise ApiError(409,"You cannot change the linked wallet while a payment or bill is active.")
         db.execute("UPDATE wallet_challenges SET used_at=? WHERE id=? AND used_at IS NULL",(now(),challenge_id))
         db.execute("UPDATE users SET wallet_address=? WHERE id=?",(address,user["id"]))
         db.execute("UPDATE bills SET merchant_wallet=? WHERE owner_id=? AND merchant_wallet IS NULL AND requests_created_at IS NULL",(address,user["id"]))
@@ -504,17 +536,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200,{"user":self.user_payload(updated),"verified":True})
 
     def wallet_challenge(self,db,user):
-        data=self.body(); address=clean_text(data.get("address"),"Cüzdan adresi",64)
+        data=self.body(); address=clean_text(data.get("address"),"Wallet address",64)
         try:
             if len(decode_base58(address)) != 32: raise ValueError("public key length")
         except Exception as exc:
-            raise ApiError(400,"Solana cüzdan adresi geçersiz.") from exc
+            raise ApiError(400,"Invalid Solana wallet address.") from exc
         occupied=db.execute("SELECT id FROM users WHERE wallet_address=? AND id<>?",(address,user["id"])).fetchone()
-        if occupied: raise ApiError(409,"Bu cüzdan başka bir AllSet hesabına bağlı.")
+        if occupied: raise ApiError(409,"This wallet is linked to another AllSet account.")
         challenge_id=str(uuid.uuid4()); issued=now(); nonce=secrets.token_urlsafe(24)
-        message=("AllSet cüzdan sahipliği doğrulaması\n"
-                 f"Hesap: {user['id']}\nCüzdan: {address}\nNonce: {nonce}\nZaman: {issued}\n"
-                 "Bu imza yalnızca cüzdan sahipliğini doğrular; token transferi başlatmaz.")
+        message=("AllSet wallet ownership verification\n"
+                 f"Account: {user['id']}\nWallet: {address}\nNonce: {nonce}\nTime: {issued}\n"
+                 "This signature only proves wallet ownership; it does not initiate a token transfer.")
         db.execute("DELETE FROM wallet_challenges WHERE expires_at<? OR used_at IS NOT NULL",(issued-600,))
         db.execute("INSERT INTO wallet_challenges(id,user_id,wallet_address,message,expires_at) VALUES(?,?,?,?,?)",
                    (challenge_id,user["id"],address,message,issued+300))
@@ -524,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
         pending=db.execute("""SELECT 1 FROM payment_requests pr JOIN bills b ON b.id=pr.bill_id
             WHERE pr.user_id=? AND pr.status IN ('pending','paid') AND b.status NOT IN ('settled','refunded') LIMIT 1""",(user["id"],)).fetchone()
         if not pending: pending=db.execute("SELECT 1 FROM bills WHERE owner_id=? AND merchant_wallet=? AND status NOT IN ('settled','refunded') LIMIT 1",(user["id"],user["wallet_address"])).fetchone()
-        if pending: raise ApiError(409,"Ödeme talebin sonuçlanmadan cüzdanı kaldıramazsın.")
+        if pending: raise ApiError(409,"You cannot unlink your wallet while a payment request is still active.")
         db.execute("UPDATE users SET wallet_address=NULL WHERE id=?",(user["id"],))
         self.send_json(200,{"unlinked":True})
 
@@ -533,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             import solana_chain
             return solana_chain
         except ImportError as exc:
-            raise ApiError(503,"Solana bileşenleri kurulu değil. allset-backend/start.command dosyasını çalıştır.") from exc
+            raise ApiError(503,"Solana components are missing. Run allset-backend/start.command.") from exc
 
     def _sync_chain_state(self,db,bill,state):
         if state is None: return
@@ -563,14 +595,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if action=="initialize":
-            if not bill["requests_created_at"]: raise ApiError(409,"Önce katılımcıları seçip hesap paylarını oluştur.")
-            if user["id"]!=bill["session_owner_id"]: raise ApiError(403,"Escrow'u yalnızca bölüştürmeyi başlatan kişi oluşturabilir.")
+            if not bill["requests_created_at"]: raise ApiError(409,"Select participants and create their shares first.")
+            if user["id"]!=bill["session_owner_id"]: raise ApiError(403,"Only the person who started the split can create the escrow.")
             wallet=user["wallet_address"]
-            if not wallet: raise ApiError(409,"Escrow'u başlatmadan önce Phantom cüzdanını bağla.")
-            if not bill["merchant_wallet"]: raise ApiError(409,"İşletme hesabını oluşturan kişi önce cüzdanını bağlamalı; sonra adisyonu yeniden oluşturmalı.")
+            if not wallet: raise ApiError(409,"Connect your Phantom wallet before starting the escrow.")
+            if not bill["merchant_wallet"]: raise ApiError(409,"The business account owner must connect a wallet and then recreate the bill.")
             rows=db.execute("SELECT p.amount_minor,u.wallet_address FROM bill_participants p JOIN users u ON u.id=p.user_id WHERE p.bill_id=? ORDER BY p.rowid",(bid,)).fetchall()
-            if any(not row["wallet_address"] for row in rows): raise ApiError(409,"Katılımcıların hepsi Phantom cüzdanını bağlamalı.")
-            if any(row["amount_minor"]<=0 for row in rows): raise ApiError(409,"Her katılımcının payı sıfırdan büyük olmalı.")
+            if any(not row["wallet_address"] for row in rows): raise ApiError(409,"Every participant must connect a Phantom wallet.")
+            if any(row["amount_minor"]<=0 for row in rows): raise ApiError(409,"Each participant’s share must be greater than zero.")
             allocations=[(row["wallet_address"],row["amount_minor"]*10_000) for row in rows]
             try:
                 transaction,escrow_address=chain.prepare_initialize(wallet,bill["merchant_wallet"],bill_digest,bill["total_minor"]*10_000,bill["expires_at"],allocations)
@@ -580,27 +612,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if action in ("deposit","refund"):
-            if not bill["requests_created_at"]: raise ApiError(409,"Bu adisyonun ödeme talepleri henüz oluşturulmadı.")
-            if not user["wallet_address"]: raise ApiError(409,"Ödeme yapmadan önce Phantom cüzdanını bağla.")
+            if not bill["requests_created_at"]: raise ApiError(409,"Payment requests for this bill have not been created yet.")
+            if not user["wallet_address"]: raise ApiError(409,"Connect your Phantom wallet before paying.")
             if not db.execute("SELECT 1 FROM bill_participants WHERE bill_id=? AND user_id=?",(bid,user["id"])).fetchone():
-                raise ApiError(403,"Bu adisyonda ödeme payın yok.")
+                raise ApiError(403,"You do not have a payment share for this bill.")
             try: state=chain.read_escrow(escrow_address,bill_digest)
             except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
-            if state is None: raise ApiError(409,"Escrow henüz oluşturulmadı. Bölüştürmeyi başlatan kişi ödemeyi başlatmalı.")
+            if state is None: raise ApiError(409,"The escrow has not been created yet. The person who started the split must initialize it.")
             if action=="deposit":
                 allocation=next((p for p in state["participants"] if p["wallet"]==user["wallet_address"]),None)
-                if allocation is None: raise ApiError(403,"Cüzdan bu adisyonun katılımcı listesinde değil.")
-                if allocation["paid"]: raise ApiError(409,"Bu ödeme zaten zincirde tamamlandı.")
-                if state["status"]!="open" or now()>state["deadline"]: raise ApiError(409,"Ödeme süresi dolmuş veya escrow kapanmış.")
+                if allocation is None: raise ApiError(403,"This wallet is not on the bill’s participant list.")
+                if allocation["paid"]: raise ApiError(409,"This payment has already completed on-chain.")
+                if state["status"]!="open" or now()>state["deadline"]: raise ApiError(409,"The payment period has expired or the escrow is closed.")
                 try: transaction=chain.prepare_deposit(user["wallet_address"],bill_digest,allocation["amount"],chain.Pubkey.from_string(escrow_address))
                 except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
                 self.send_json(200,{"transaction":transaction,"escrowAddress":escrow_address,"kind":"deposit","amountMinor":allocation["amount"]//10_000,"expiresAt":state["deadline"]})
                 return
             if now()<state["deadline"] or state["status"] not in ("open","refunding"):
-                raise ApiError(409,"İade yalnızca eksik ödeme süresi dolduktan sonra başlatılabilir.")
+                raise ApiError(409,"A refund can only be started after the payment period expires with an unpaid balance.")
             allocation=next((p for p in state["participants"] if p["wallet"]==user["wallet_address"]),None)
-            if allocation is None or not allocation["paid"]: raise ApiError(409,"İade edilecek tamamlanmış bir ödemen yok.")
-            if allocation["refunded"]: raise ApiError(409,"Bu ödeme daha önce iade edilmiş.")
+            if allocation is None or not allocation["paid"]: raise ApiError(409,"You do not have a completed payment to refund.")
+            if allocation["refunded"]: raise ApiError(409,"This payment has already been refunded.")
             try: transaction=chain.prepare_refund(user["wallet_address"],bill_digest,chain.Pubkey.from_string(escrow_address))
             except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
             self.send_json(200,{"transaction":transaction,"escrowAddress":escrow_address,"kind":"refund","amountMinor":allocation["amount"]//10_000})
@@ -608,44 +640,44 @@ class Handler(BaseHTTPRequestHandler):
 
         if action=="settle":
             if user["id"]!=bill["owner_id"] or not bill["merchant_wallet"] or user["wallet_address"]!=bill["merchant_wallet"]:
-                raise ApiError(403,"İşletmeye aktarımı yalnızca cüzdanı işletme olarak bağlayan hesap başlatabilir.")
+                raise ApiError(403,"Only the account linked to the business wallet can transfer funds to the business.")
             try: state=chain.read_escrow(escrow_address,bill_digest)
             except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
-            if state is None or state["status"]!="funded": raise ApiError(409,"Bütün katılımcılar ödeme yapmadan işletmeye aktarım yapılamaz.")
+            if state is None or state["status"]!="funded": raise ApiError(409,"Funds cannot be transferred to the business until all participants have paid.")
             try: transaction=chain.prepare_settle(user["wallet_address"],bill["merchant_wallet"],bill_digest,chain.Pubkey.from_string(escrow_address))
             except chain.ChainError as exc: raise ApiError(502,str(exc)) from exc
             self.send_json(200,{"transaction":transaction,"escrowAddress":escrow_address,"kind":"settle","amountMinor":bill["total_minor"]})
             return
 
         if action=="confirm":
-            data=self.body(); kind=clean_text(data.get("kind"),"İşlem türü",40)
-            signature=clean_text(data.get("signature"),"İşlem imzası",100)
+            data=self.body(); kind=clean_text(data.get("kind"),"Transaction type",40)
+            signature=clean_text(data.get("signature"),"Transaction signature",100)
             expected_action={"initialize_escrow":"initialize_escrow","deposit":"deposit","settle":"settle","refund":"refund"}.get(kind)
-            if not expected_action: raise ApiError(400,"İşlem türü geçersiz.")
-            if not user["wallet_address"]: raise ApiError(409,"İşlemi imzalayan cüzdan artık hesaba bağlı değil.")
+            if not expected_action: raise ApiError(400,"Invalid transaction type.")
+            if not user["wallet_address"]: raise ApiError(409,"The wallet that signed this transaction is no longer linked to the account.")
             if kind=="initialize_escrow" and user["id"]!=bill["session_owner_id"]:
-                raise ApiError(403,"Bu ödeme oturumunu sen başlatmadın.")
+                raise ApiError(403,"You did not start this payment session.")
             if kind=="settle" and user["id"]!=bill["owner_id"]:
-                raise ApiError(403,"İşletme adisyonunu yalnızca oluşturan hesap kapatabilir.")
+                raise ApiError(403,"Only the account that created this business bill can close it.")
             if kind in ("deposit","refund") and not db.execute("SELECT 1 FROM bill_participants WHERE bill_id=? AND user_id=?",(bid,user["id"])).fetchone():
-                raise ApiError(403,"Bu adisyonda ödeme payın yok.")
+                raise ApiError(403,"You do not have a payment share for this bill.")
             try:
                 chain.verify_program_transaction(signature,expected_action,bill_digest,user["wallet_address"],escrow_address)
                 state=chain.read_escrow(escrow_address,bill_digest)
             except chain.ChainError as exc: raise ApiError(409,str(exc)) from exc
-            if state is None: raise ApiError(409,"İşlem onaylandı ancak escrow hesabı henüz okunamıyor.")
+            if state is None: raise ApiError(409,"The transaction was confirmed, but the escrow account cannot be read yet.")
             if kind=="initialize_escrow":
                 if state["creator"]!=user["wallet_address"] or state["merchant"]!=bill["merchant_wallet"] or state["totalAmount"]!=bill["total_minor"]*10_000:
-                    raise ApiError(409,"Zincirdeki escrow bu adisyonun işletme ve tutar bilgileriyle uyuşmuyor.")
+                    raise ApiError(409,"The on-chain escrow does not match this bill’s business and amount.")
                 expected={row["wallet_address"]:row["amount_minor"]*10_000 for row in db.execute("SELECT p.amount_minor,u.wallet_address FROM bill_participants p JOIN users u ON u.id=p.user_id WHERE p.bill_id=?",(bid,)).fetchall()}
                 actual={p["wallet"]:p["amount"] for p in state["participants"]}
-                if expected!=actual: raise ApiError(409,"Zincirdeki ödeme payları uygulamadaki paylarla eşleşmiyor.")
+                if expected!=actual: raise ApiError(409,"On-chain payment shares do not match the shares in the app.")
                 db.execute("UPDATE bills SET escrow_address=?,escrow_init_signature=?,chain_status=? WHERE id=?",(escrow_address,signature,state["status"],bid))
             elif kind=="deposit":
                 allocation=next((p for p in state["participants"] if p["wallet"]==user["wallet_address"]),None)
                 expected=db.execute("SELECT amount_minor FROM bill_participants WHERE bill_id=? AND user_id=?",(bid,user["id"])).fetchone()
                 if not allocation or not allocation["paid"] or not expected or allocation["amount"]!=expected["amount_minor"]*10_000:
-                    raise ApiError(409,"Zincir işlemi bu kullanıcı için beklenen payı ödemedi.")
+                    raise ApiError(409,"The on-chain transaction did not pay the expected share for this user.")
                 existing=db.execute("SELECT id FROM payments WHERE bill_id=? AND user_id=? AND status='confirmed'",(bid,user["id"])).fetchone()
                 if not existing:
                     db.execute("INSERT OR IGNORE INTO payments(id,bill_id,user_id,amount_minor,tx_signature,status,created_at) VALUES(?,?,?,?,?,'confirmed',?)",
@@ -654,23 +686,23 @@ class Handler(BaseHTTPRequestHandler):
                 allocation=next((p for p in state["participants"] if p["wallet"]==user["wallet_address"]),None)
                 payment=db.execute("SELECT id FROM payments WHERE bill_id=? AND user_id=? AND status='confirmed' ORDER BY created_at DESC LIMIT 1",(bid,user["id"])).fetchone()
                 if not allocation or not allocation["refunded"] or not payment:
-                    raise ApiError(409,"Zincirde iade doğrulanamadı. Daha önceki ödeme kaydıyla eşleşme bulunamadı.")
+                    raise ApiError(409,"The refund could not be verified on-chain. No matching prior payment was found.")
                 db.execute("INSERT OR IGNORE INTO refunds(id,payment_id,tx_signature,status,created_at) VALUES(?,?,?,'confirmed',?)",
                            (str(uuid.uuid4()),payment["id"],signature,now()))
             elif kind=="settle" and state["status"]!="settled":
-                raise ApiError(409,"İşletmeye aktarım henüz zincirde sonuçlanmadı.")
+                raise ApiError(409,"The transfer to the business has not completed on-chain yet.")
             self._sync_chain_state(db,bill,state)
             if kind=="settle": db.execute("UPDATE bills SET status='settled',settled_at=COALESCE(settled_at,?) WHERE id=?",(now(),bid))
             self.send_json(200,{"verified":True,"signature":signature,"escrow":state,"bill":self.bill_payload(db,bid)})
             return
 
-        raise ApiError(404,"Bu ödeme işlemi bulunamadı.")
+        raise ApiError(404,"Payment transaction not found.")
 
 
 if __name__ == "__main__":
     initialize()
-    print(f"AllSet API hazır: http://{HOST}:{PORT}  (veritabanı: {DB_PATH})")
+    print(f"AllSet API ready: http://{HOST}:{PORT}  (database: {DB_PATH})")
     try:
         ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
     except KeyboardInterrupt:
-        print("AllSet API kapatıldı.")
+        print("AllSet API stopped.")

@@ -56,9 +56,9 @@ def rpc(method: str, params: list[Any]) -> Any:
         with urllib.request.urlopen(request, timeout=15) as response:
             result = json.loads(response.read())
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise ChainError(f"Devnet'e bağlanılamadı: {exc}") from exc
+        raise ChainError(f"Could not connect to Devnet: {exc}") from exc
     if "error" in result:
-        raise ChainError(result["error"].get("message", "Solana RPC isteği başarısız."))
+        raise ChainError(result["error"].get("message", "The Solana RPC request failed."))
     return result.get("result")
 
 
@@ -102,9 +102,9 @@ def broadcast_transaction(signed_transaction_base64: str) -> str:
     try:
         raw = base64.b64decode(signed_transaction_base64, validate=True)
     except (ValueError, base64.binascii.Error) as exc:
-        raise ChainError("İmzalı Solana işleminin Base64 biçimi geçersiz.") from exc
+        raise ChainError("The signed Solana transaction has invalid Base64 encoding.") from exc
     if not 65 <= len(raw) <= 1232:
-        raise ChainError("İmzalı Solana işleminin boyutu geçersiz.")
+        raise ChainError("The signed Solana transaction has an invalid size.")
     signature = rpc("sendTransaction", [signed_transaction_base64, {
         "encoding": "base64",
         "skipPreflight": False,
@@ -112,7 +112,7 @@ def broadcast_transaction(signed_transaction_base64: str) -> str:
         "maxRetries": 3,
     }])
     if not isinstance(signature, str) or not signature:
-        raise ChainError("Solana RPC işlem imzası döndürmedi.")
+        raise ChainError("The Solana RPC did not return a transaction signature.")
     return signature
 
 
@@ -177,10 +177,10 @@ def read_escrow(address: str, expected_bill_id: bytes | None = None) -> dict[str
     if account is None:
         return None
     if account.get("owner") != str(program_id()):
-        raise ChainError("Escrow hesabının sahibi beklenen AllSet programı değil.")
+        raise ChainError("The escrow account is not owned by the expected AllSet program.")
     raw = base64.b64decode(account["data"][0])
     if raw[:8] != sha_discriminator("account", "Escrow"):
-        raise ChainError("Escrow hesabının veri biçimi geçersiz.")
+        raise ChainError("The escrow account data is invalid.")
     offset = 8
     stored_bill_id = raw[offset:offset + 32]; offset += 32
     creator = str(Pubkey.from_bytes(raw[offset:offset + 32])); offset += 32
@@ -190,7 +190,7 @@ def read_escrow(address: str, expected_bill_id: bytes | None = None) -> dict[str
     status = raw[offset]; offset += 1
     count = struct.unpack_from("<I", raw, offset)[0]; offset += 4
     if count > 40:
-        raise ChainError("Escrow hesabında katılımcı sayısı geçersiz.")
+        raise ChainError("The escrow account has an invalid participant count.")
     allocations = []
     for _ in range(count):
         wallet = str(Pubkey.from_bytes(raw[offset:offset + 32])); offset += 32
@@ -198,9 +198,9 @@ def read_escrow(address: str, expected_bill_id: bytes | None = None) -> dict[str
         paid, refunded = raw[offset] != 0, raw[offset + 1] != 0; offset += 2
         allocations.append({"wallet": wallet, "amount": amount, "paid": paid, "refunded": refunded})
     if expected_bill_id is not None and stored_bill_id != expected_bill_id:
-        raise ChainError("Escrow hesabı farklı bir adisyona ait.")
+        raise ChainError("The escrow account belongs to a different bill.")
     if mint != str(usdc_mint()):
-        raise ChainError("Escrow hesabı Devnet USDC dışında bir token kullanıyor.")
+        raise ChainError("The escrow account uses a token other than Devnet USDC.")
     return {
         "address": address, "billIdHash": stored_bill_id.hex(), "creator": creator, "merchant": merchant,
         "mint": mint, "totalAmount": total_amount, "paidAmount": paid_amount, "deadline": deadline,
@@ -215,7 +215,7 @@ def _decode_base58(value: str) -> bytes:
         try:
             number = number * 58 + alphabet.index(char)
         except ValueError as exc:
-            raise ChainError("İşlem imzası geçersiz.") from exc
+            raise ChainError("Invalid transaction signature.") from exc
     raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
     return b"\0" * (len(value) - len(value.lstrip("1"))) + raw
 
@@ -223,16 +223,16 @@ def _decode_base58(value: str) -> bytes:
 def verify_program_transaction(signature: str, action: str, expected_bill_id: bytes, expected_signer: str,
                                 expected_escrow: str) -> None:
     if len(_decode_base58(signature)) != 64:
-        raise ChainError("İşlem imzasının biçimi geçersiz.")
+        raise ChainError("Invalid transaction signature format.")
     result = rpc("getSignatureStatuses", [[signature], {"searchTransactionHistory": True}])
     status = result["value"][0]
     if status is None or status.get("err") is not None:
-        raise ChainError("İşlem henüz zincirde doğrulanmadı.")
+        raise ChainError("The transaction has not been confirmed on-chain yet.")
     if status.get("confirmationStatus") not in ("confirmed", "finalized"):
-        raise ChainError("İşlem henüz onaylanmadı.")
+        raise ChainError("The transaction has not been finalized yet.")
     transaction = rpc("getTransaction", [signature, {"encoding": "json", "commitment": "confirmed", "maxSupportedTransactionVersion": 0}])
     if transaction is None or transaction.get("meta", {}).get("err") is not None:
-        raise ChainError("İşlem başarısız veya henüz okunamıyor.")
+        raise ChainError("The transaction failed or cannot be read yet.")
     message = transaction["transaction"]["message"]
     keys = message.get("accountKeys", [])
     key_strings = [item.get("pubkey") if isinstance(item, dict) else item for item in keys]
@@ -252,5 +252,5 @@ def verify_program_transaction(signature: str, action: str, expected_bill_id: by
         verified = True
         break
     if not verified:
-        raise ChainError("İşlem, bu kullanıcının bu AllSet adisyonu için imzaladığı işlem değil.")
+        raise ChainError("This is not the transaction signed by this user for this AllSet bill.")
 

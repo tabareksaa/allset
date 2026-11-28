@@ -6,7 +6,7 @@ resolution = true
 skip-lint = false
 
 [programs.devnet]
-allset_escrow = "5vNQ9pD2DK3BUB4hEh8DnkSd3YQVj3vm3JW9gViLsr1y"
+allset_escrow = "Buqk5qPj7Es3VU8fXPdnJs13TeiRvE8XZnS5oDVLwo2S"
 
 [provider]
 cluster = "Devnet"

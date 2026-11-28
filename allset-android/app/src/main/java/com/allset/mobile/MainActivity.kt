@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -79,6 +80,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val Forest = Color(0xFF1E765D)
 private val Ink = Color(0xFF172B28)
@@ -99,8 +103,9 @@ private data class Bill(
 )
 private data class PaymentAssignedItem(val name: String, val quantity: Int, val totalMinor: Long)
 private data class PaymentRequest(val id: String, val billId: String, val merchant: String, val code: String, val amountMinor: Long, val status: String, val expiresAt: Long, val billStatus: String, val items: List<PaymentAssignedItem>)
+private data class ChatMessage(val id: String, val groupId: String, val senderId: String, val senderName: String, val body: String, val createdAt: Long)
 private data class AuthSubmission(val register: Boolean, val name: String, val email: String, val password: String)
-private enum class AppTab(val title: String, val symbol: String) { ACCOUNT("Hesap", "⌂"), PAYMENTS("Ödemeler", "↗"), GROUPS("Gruplar", "♧"), MERCHANT("İşletme", "▤") }
+private enum class AppTab(val title: String, val symbol: String) { ACCOUNT("Account", "⌂"), PAYMENTS("Payments", "↗"), GROUPS("Groups", "♧"), CHAT("Chat", "☏"), MERCHANT("Business", "▤") }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -126,6 +131,7 @@ private fun AllSetApp(initialCode: String?) {
     var token by remember { mutableStateOf(preferences.getString("token", null)) }
     var profile by remember { mutableStateOf<Person?>(null) }
     var groups by remember { mutableStateOf(emptyList<FriendGroup>()) }
+    var chatMessages by remember { mutableStateOf(emptyList<ChatMessage>()) }
     var bills by remember { mutableStateOf(emptyList<Bill>()) }
     var requests by remember { mutableStateOf(emptyList<PaymentRequest>()) }
     var activeBill by remember { mutableStateOf<Bill?>(null) }
@@ -153,11 +159,18 @@ private fun AllSetApp(initialCode: String?) {
         if (activeBill == null || bills.any { it.id == activeBill?.id }) activeBill = bills.firstOrNull { it.id == activeBill?.id } ?: bills.firstOrNull()
     }
 
+    suspend fun refreshChat(currentToken: String, groupId: String) {
+        if (groupId.isBlank()) { chatMessages = emptyList(); return }
+        val response = withContext(Dispatchers.IO) { Api.request("/api/groups/$groupId/messages", token = currentToken) }
+        val rows = response.optJSONArray("messages") ?: JSONArray()
+        chatMessages = (0 until rows.length()).map { rows.getJSONObject(it).toChatMessage() }
+    }
+
     fun runAction(action: suspend () -> Unit) {
         scope.launch {
             busy = true
             try { action(); message = null }
-            catch (e: Exception) { message = e.message ?: "İşlem tamamlanamadı." }
+            catch (e: Exception) { message = e.message ?: "The action could not be completed." }
             finally { busy = false }
         }
     }
@@ -201,7 +214,7 @@ private fun AllSetApp(initialCode: String?) {
                 val uri = runCatching { Uri.parse(scanned) }.getOrNull()
                 val code = uri?.takeIf { it.scheme == "allset" && it.host == "bill" }?.lastPathSegment
                 if (code.isNullOrBlank()) {
-                    message = "Bu QR kod bir AllSet adisyonu değil."
+                    message = "This QR code is not an AllSet bill."
                 } else {
                     val currentToken = token ?: return@addOnSuccessListener
                     runAction {
@@ -212,12 +225,12 @@ private fun AllSetApp(initialCode: String?) {
                     }
                 }
             }
-            .addOnFailureListener { error -> message = error.message ?: "QR kod okutulamadı." }
+            .addOnFailureListener { error -> message = error.message ?: "The QR code could not be scanned." }
     }
 
     suspend fun runWalletTransaction(unsignedBase64: String, currentToken: String): String {
         val expectedAddress = profile?.walletAddress?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Önce Phantom cüzdanını bağla.")
+            ?: throw IllegalStateException("Connect your Phantom wallet first.")
         val signedBase64 = phantom.signTransaction(unsignedBase64, expectedAddress)
         return withContext(Dispatchers.IO) {
             Api.request("/api/solana/broadcast", "POST", currentToken,
@@ -245,14 +258,16 @@ private fun AllSetApp(initialCode: String?) {
                             confirmed = true
                         } catch (error: Exception) {
                             lastError = error
-                            val retryable = error.message?.contains("henüz", ignoreCase = true) == true ||
-                                error.message?.contains("okunamıyor", ignoreCase = true) == true
+                            val errorText = error.message.orEmpty()
+                            val retryable = errorText.contains("cannot be read", ignoreCase = true) ||
+                                (errorText.contains("yet", ignoreCase = true) &&
+                                    listOf("confirm", "final", "read").any { errorText.contains(it, ignoreCase = true) })
                             if (!retryable) throw error
                             delay(1500)
                         }
                     }
                 }
-                if (!confirmed) throw lastError ?: IllegalStateException("Zincir işlemi doğrulanamadı.")
+                if (!confirmed) throw lastError ?: IllegalStateException("The on-chain transaction could not be confirmed.")
             }
             if (action == "deposit") {
                 val current = withContext(Dispatchers.IO) { Api.request("/api/bills/$billId/escrow", token = currentToken) }
@@ -269,7 +284,7 @@ private fun AllSetApp(initialCode: String?) {
         if (granted && submission != null) {
             submitAuth(submission)
         } else if (submission != null) {
-            message = "AllSet sunucusuna bağlanmak için Yerel ağ izni gerekli."
+            message = "Local network access is required to connect to the AllSet server."
         }
     }
 
@@ -296,8 +311,18 @@ private fun AllSetApp(initialCode: String?) {
             preferences.edit().remove("token").apply()
             token = null
             profile = null
-            message = e.message ?: "Sunucuya bağlanılamadı."
+            message = e.message ?: "Could not connect to the server."
         } finally { loading = false }
+    }
+
+    LaunchedEffect(token, selectedTab, selectedGroupId) {
+        val current = token ?: return@LaunchedEffect
+        if (selectedTab != AppTab.CHAT) return@LaunchedEffect
+        chatMessages = emptyList()
+        while (true) {
+            runCatching { refreshChat(current, selectedGroupId) }
+            delay(5_000)
+        }
     }
 
     LaunchedEffect(token, initialCode) {
@@ -306,7 +331,7 @@ private fun AllSetApp(initialCode: String?) {
                 val result = withContext(Dispatchers.IO) { Api.request("/public/bills/${initialCode}").getJSONObject("bill") }
                 activeBill = result.toBill()
                 selectedTab = AppTab.ACCOUNT
-            } catch (e: Exception) { message = e.message ?: "QR kod açılamadı." }
+            } catch (e: Exception) { message = e.message ?: "Could not open the QR code." }
         }
     }
 
@@ -334,7 +359,7 @@ private fun AllSetApp(initialCode: String?) {
                     Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("allset", color = Forest, fontSize = 23.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
                         Text(profile?.name ?: "", color = Muted, fontSize = 12.sp)
-                        TextButton(onClick = { preferences.edit().remove("token").apply(); token = null; profile = null; activeBill = null }) { Text("Çıkış", color = Forest) }
+                        TextButton(onClick = { preferences.edit().remove("token").apply(); token = null; profile = null; activeBill = null }) { Text("Log out", color = Forest) }
                     }
                 },
                 bottomBar = {
@@ -382,6 +407,19 @@ private fun AllSetApp(initialCode: String?) {
                         { group, person -> runAction { withContext(Dispatchers.IO) { Api.request("/api/groups/${group.id}/members", "DELETE", currentToken, JSONObject().put("userId", person.id)) }; refresh(currentToken) } },
                         { runAction(it) }, { refresh(currentToken) },
                     )
+                    AppTab.CHAT -> ChatScreen(
+                        Modifier.padding(padding), groups, selectedGroupId, chatMessages, profile?.id.orEmpty(), busy,
+                        onGroup = { selectedGroupId = it },
+                        onSend = { body ->
+                            val groupId = selectedGroupId
+                            runAction {
+                                withContext(Dispatchers.IO) {
+                                    Api.request("/api/groups/$groupId/messages", "POST", currentToken, JSONObject().put("body", body))
+                                }
+                                refreshChat(currentToken, groupId)
+                            }
+                        },
+                    )
                     AppTab.MERCHANT -> MerchantScreen(
                         Modifier.padding(padding), bills, activeBill, currentToken, busy, { runAction(it) },
                         { bill -> activeBill = bill; selectedTab = AppTab.ACCOUNT }, { refresh(currentToken) },
@@ -402,26 +440,26 @@ private fun AuthScreen(busy: Boolean, error: String?, onSubmit: (Boolean, String
     Column(Modifier.fillMaxSize().background(CanvasColor).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text("allset", color = Forest, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(5.dp))
-        Text("Hesabı birlikte, kolayca bölüş.", color = Muted, fontSize = 15.sp)
+        Text("Split expenses together, with ease.", color = Muted, fontSize = 15.sp)
         Spacer(Modifier.height(22.dp))
         Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                Text(if (register) "Hesap oluştur" else "Giriş yap", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(if (register) "Create account" else "Sign in", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(13.dp))
-                if (register) { OutlinedTextField(name, { name = it }, label = { Text("Adın") }, singleLine = true, modifier = Modifier.fillMaxWidth()) ; Spacer(Modifier.height(8.dp)) }
-                OutlinedTextField(email, { email = it }, label = { Text("E-posta") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (register) { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth()) ; Spacer(Modifier.height(8.dp)) }
+                OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(password, { password = it }, label = { Text("Şifre (en az 10 karakter)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(password, { password = it }, label = { Text("Password (at least 10 characters)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(13.dp))
                 Button(onClick = { onSubmit(register, name.trim(), email.trim(), password) }, enabled = !busy && email.isNotBlank() && password.isNotBlank() && (!register || name.isNotBlank()), modifier = Modifier.fillMaxWidth().height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = Forest)) {
-                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (register) "Hesap oluştur" else "Giriş yap", fontWeight = FontWeight.Bold)
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (register) "Create account" else "Sign in", fontWeight = FontWeight.Bold)
                 }
-                TextButton(onClick = { register = !register }) { Text(if (register) "Zaten hesabın var mı? Giriş yap" else "Yeni misin? Hesap oluştur", color = Forest) }
+                TextButton(onClick = { register = !register }) { Text(if (register) "Already have an account? Sign in" else "New here? Create an account", color = Forest) }
             }
         }
         if (!error.isNullOrBlank()) Text(error, color = Color(0xFFAD493F), modifier = Modifier.padding(top = 12.dp))
         Spacer(Modifier.height(14.dp))
-        Text("Sunucu: ${Api.BASE_URL}", color = Muted, fontSize = 11.sp)
+        Text("Server: ${Api.BASE_URL}", color = Muted, fontSize = 11.sp)
     }
 }
 
@@ -438,20 +476,20 @@ private fun AccountScreen(
     val group = groups.firstOrNull { it.id == selectedGroupId } ?: groups.firstOrNull()
     LaunchedEffect(group?.id, bill?.id) { picked = group?.members?.map { it.id }?.toSet().orEmpty() }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        ScreenTitle("Hesap", "Adisyon ve kişi payları sunucuda saklanır.")
+        ScreenTitle("Account", "Bills and each person’s share are saved on the server.")
         WalletCard(profile?.walletAddress.orEmpty(), onWalletConnect)
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onScan, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("QR kod okut") }
+        OutlinedButton(onClick = onScan, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Scan QR code") }
         Spacer(Modifier.height(10.dp))
         if (bill == null) {
-            InfoCard("Henüz adisyon yok", "İşletme sekmesinden adisyon oluşturabilir ya da işletmenin QR kodunu okutabilirsin.")
-            Spacer(Modifier.height(12.dp)); Button(onClick = onRefresh) { Text("Yenile") }
+            InfoCard("No bills yet", "Create a bill from the Business tab, or scan the business QR code.")
+            Spacer(Modifier.height(12.dp)); Button(onClick = onRefresh) { Text("Refresh") }
             return@Column
         }
         BillCard(bill)
         Spacer(Modifier.height(13.dp))
         if (!bill.requestsCreated) {
-            Text("Ödemeye katılacak grup", color = Ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("Group joining the bill", color = Ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             Spacer(Modifier.height(7.dp))
             GroupPicker(groups, selectedGroupId, onGroup)
             Spacer(Modifier.height(7.dp))
@@ -462,23 +500,23 @@ private fun AccountScreen(
                 }
             }
             Spacer(Modifier.height(7.dp))
-            Button(onClick = { onSplitEqual(picked.toList()) }, enabled = !busy && picked.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Eşit bölüştür ve talepleri oluştur") }
+            Button(onClick = { onSplitEqual(picked.toList()) }, enabled = !busy && picked.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Split equally and create payment requests") }
             Spacer(Modifier.height(7.dp))
-            OutlinedButton(onClick = { showAssignments = true }, enabled = !busy && picked.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Ürünleri kişilere ata") }
+            OutlinedButton(onClick = { showAssignments = true }, enabled = !busy && picked.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Assign items to people") }
             Spacer(Modifier.height(8.dp))
-            Text("Ödeme talepleri oluşturulunca paylar değiştirilemez.", color = Muted, fontSize = 11.sp)
+            Text("Shares cannot be changed after payment requests are created.", color = Muted, fontSize = 11.sp)
         } else {
-            SectionLabel("Ödeme talepleri", "${moneyMinor(bill.paidMinor)} / ${moneyMinor(bill.totalMinor)}")
+            SectionLabel("Payment requests", "${moneyMinor(bill.paidMinor)} / ${moneyMinor(bill.totalMinor)}")
             Spacer(Modifier.height(8.dp))
             bill.participants.forEach { participant ->
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { Text(participant.name, color = Ink, fontWeight = FontWeight.SemiBold); Text(if (participant.status == "paid") "Ödendi" else "Ödeme bekliyor", color = Muted, fontSize = 11.sp) }
+                    Column(Modifier.weight(1f)) { Text(participant.name, color = Ink, fontWeight = FontWeight.SemiBold); Text(if (participant.status == "paid") "Paid" else "Payment pending", color = Muted, fontSize = 11.sp) }
                     Text(moneyMinor(participant.amountMinor), color = Ink, fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(10.dp))
-            InfoCard("Devnet test ağı", "Ödemeler gerçek para değildir. Phantom cüzdanlarında Devnet SOL ve test USDC olmalı; escrow ödemeleri için allset-chain programı Devnet'e deploy edilmelidir.")
-            Spacer(Modifier.height(10.dp)); TextButton(onClick = onPaymentTab) { Text("Ödeme taleplerine git →") }
+            InfoCard("Devnet test network", "These payments are not real money. Phantom wallets need Devnet SOL and test USDC. The allset-chain program must be deployed to Devnet for escrow payments.")
+            Spacer(Modifier.height(10.dp)); TextButton(onClick = onPaymentTab) { Text("Go to payment requests →") }
         }
     }
     if (showAssignments && bill != null) ItemAssignmentsDialog(bill, group?.members.orEmpty().filter { it.id in picked }, onDismiss = { showAssignments = false }, onSubmit = { assignments -> showAssignments = false; onSplitItems(picked.toList(), assignments) })
@@ -489,11 +527,11 @@ private fun WalletCard(walletAddress: String, onConnect: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(15.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Phantom cüzdanı", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text(if (walletAddress.isBlank()) "Cüzdan bağlanmadı" else "${walletAddress.take(6)}…${walletAddress.takeLast(5)} · Devnet",
+                Text("Phantom wallet", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(if (walletAddress.isBlank()) "Wallet not connected" else "${walletAddress.take(6)}…${walletAddress.takeLast(5)} · Devnet",
                     color = if (walletAddress.isBlank()) Muted else Forest, fontSize = 11.sp)
             }
-            OutlinedButton(onClick = onConnect) { Text(if (walletAddress.isBlank()) "Bağla" else "Yenile") }
+            OutlinedButton(onClick = onConnect) { Text(if (walletAddress.isBlank()) "Connect" else "Refresh") }
         }
     }
 }
@@ -504,15 +542,15 @@ private fun BillCard(bill: Bill) {
         Column(Modifier.fillMaxWidth().padding(18.dp)) {
             Text(bill.merchant, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(listOf(bill.location, bill.table).filter { it.isNotBlank() }.joinToString(" · "), color = Color.White.copy(alpha = .76f), fontSize = 12.sp)
-            Spacer(Modifier.height(16.dp)); Text("HESAP TOPLAMI", color = Color.White.copy(alpha = .72f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp)); Text("BILL TOTAL", color = Color.White.copy(alpha = .72f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
             Text(moneyMinor(bill.totalMinor), color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(7.dp)); Text("${bill.code} · ${bill.items.size} ürün", color = Color.White.copy(alpha = .8f), fontSize = 11.sp)
+            Spacer(Modifier.height(7.dp)); Text("${bill.code} · ${bill.items.size} items", color = Color.White.copy(alpha = .8f), fontSize = 11.sp)
         }
     }
     Spacer(Modifier.height(10.dp))
     Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
-            Text("Adisyon ürünleri", color = Ink, fontWeight = FontWeight.Bold)
+            Text("Bill items", color = Ink, fontWeight = FontWeight.Bold)
             bill.items.forEach { item ->
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("${item.name} × ${item.quantity}", color = Ink, fontSize = 12.sp)
@@ -526,19 +564,19 @@ private fun BillCard(bill: Bill) {
 @Composable
 private fun ItemAssignmentsDialog(bill: Bill, members: List<Person>, onDismiss: () -> Unit, onSubmit: (JSONArray) -> Unit) {
     val assignmentMap = remember(bill.id, members.map { it.id }) { mutableStateMapOf<String, String>().apply { bill.items.forEach { item -> repeat(item.quantity) { unit -> put("${item.id}:$unit", members.firstOrNull()?.id.orEmpty()) } } } }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Ürünleri ata") }, text = {
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Assign items") }, text = {
         Column(Modifier.height(380.dp).verticalScroll(rememberScrollState())) {
-            Text("Her ürün adedinin kime ait olduğunu seç.", color = Muted, fontSize = 12.sp)
+            Text("Choose who each item belongs to.", color = Muted, fontSize = 12.sp)
             bill.items.forEach { item ->
-                Spacer(Modifier.height(10.dp)); Text("${item.name} · ${moneyMinor(item.unitPriceMinor)} / adet", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                repeat(item.quantity) { unit -> AssignmentPicker("${item.id}:$unit", if (item.quantity > 1) "Adet ${unit + 1}" else "Kişi", assignmentMap, members) }
+            Spacer(Modifier.height(10.dp)); Text("${item.name} · ${moneyMinor(item.unitPriceMinor)} / item", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                repeat(item.quantity) { unit -> AssignmentPicker("${item.id}:$unit", if (item.quantity > 1) "Item ${unit + 1}" else "Person", assignmentMap, members) }
             }
         }
     }, confirmButton = { Button(onClick = {
         val list = JSONArray()
         bill.items.forEach { item -> repeat(item.quantity) { unit -> list.put(JSONObject().put("itemId", item.id).put("unitIndex", unit).put("userId", assignmentMap["${item.id}:$unit"])) } }
         onSubmit(list)
-    }, enabled = members.isNotEmpty()) { Text("Talepleri oluştur") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç") } })
+    }, enabled = members.isNotEmpty()) { Text("Create requests") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable
@@ -546,7 +584,7 @@ private fun AssignmentPicker(key: String, label: String, assignments: MutableMap
     var expanded by remember(key) { mutableStateOf(false) }
     val person = members.firstOrNull { it.id == assignments[key] }
     Box {
-        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text("$label: ${person?.name ?: "Kişi seç"}") }
+        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text("$label: ${person?.name ?: "Select a person"}") }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) { members.forEach { p -> DropdownMenuItem(text = { Text(p.name) }, onClick = { assignments[key] = p.id; expanded = false }) } }
     }
 }
@@ -560,43 +598,112 @@ private fun GroupsScreen(
     var inviteGroup by remember { mutableStateOf<FriendGroup?>(null) }
     var pendingRemoval by remember { mutableStateOf<Pair<FriendGroup, Person>?>(null) }
     Column(modifier.fillMaxSize().padding(16.dp)) {
-        ScreenTitle("Gruplarım", "Kayıtlı kişilerle yeni hesap başlat.")
-        if (groups.isEmpty()) InfoCard("Grup bulunamadı", "Arkadaş grubu oluşturup kayıtlı kişileri e-posta ile ekle.")
+        ScreenTitle("My groups", "Start a new bill with saved contacts.")
+        if (groups.isEmpty()) InfoCard("No groups found", "Create a group and add registered users by email.")
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(groups, key = { it.id }) { group ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.fillMaxWidth().padding(15.dp)) {
-                        Text(group.name, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text("${group.members.size} üye", color = Muted, fontSize = 12.sp)
+                        Text(groupTitle(group), color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("${group.members.size} members", color = Muted, fontSize = 12.sp)
                         group.members.forEach { person ->
                             Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("${person.name}  ${person.email}", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                                if (currentUserId == group.ownerId && person.id != currentUserId) TextButton(onClick = { pendingRemoval = group to person }) { Text("Kaldır", color = Color(0xFFAD493F)) }
+                                if (currentUserId == group.ownerId && person.id != currentUserId) TextButton(onClick = { pendingRemoval = group to person }) { Text("Remove", color = Color(0xFFAD493F)) }
                             }
                         }
-                        TextButton(onClick = { inviteGroup = group }) { Text("＋ Üye ekle") }
+                        TextButton(onClick = { inviteGroup = group }) { Text("＋ Add member") }
                     }
                 }
             }
         }
-        Button(onClick = { createOpen = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("＋ Yeni grup") }
+        Button(onClick = { createOpen = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("＋ New group") }
     }
-    if (createOpen) TextInputDialog("Yeni grup", "Grup adı", "Oluştur", onDismiss = { createOpen = false }) { name ->
+    if (createOpen) TextInputDialog("New group", "Group name", "Create", onDismiss = { createOpen = false }) { name ->
         createOpen = false
         launch { withContext(Dispatchers.IO) { Api.request("/api/groups", "POST", token, JSONObject().put("name", name)) }; refresh() }
     }
-    inviteGroup?.let { group -> TextInputDialog("${group.name} grubuna üye ekle", "Kişinin kayıtlı e-posta adresi", "Ekle", onDismiss = { inviteGroup = null }) { email ->
+    inviteGroup?.let { group -> TextInputDialog("Add a member to ${groupTitle(group)}", "Registered email address", "Add", onDismiss = { inviteGroup = null }) { email ->
         inviteGroup = null
         launch { withContext(Dispatchers.IO) { Api.request("/api/groups/${group.id}/members", "POST", token, JSONObject().put("email", email)) }; refresh() }
     } }
     pendingRemoval?.let { (group, person) ->
         AlertDialog(
             onDismissRequest = { pendingRemoval = null },
-            title = { Text("Grup üyesini kaldır") },
-            text = { Text("${person.name} kişisini ${group.name} grubundan çıkarmak istiyor musun?") },
-            confirmButton = { Button(onClick = { pendingRemoval = null; onRemoveMember(group, person) }) { Text("Kaldır") } },
-            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("Vazgeç") } },
+            title = { Text("Remove group member") },
+            text = { Text("Remove ${person.name} from ${groupTitle(group)}?") },
+            confirmButton = { Button(onClick = { pendingRemoval = null; onRemoveMember(group, person) }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun ChatScreen(
+    modifier: Modifier,
+    groups: List<FriendGroup>,
+    selectedGroupId: String,
+    messages: List<ChatMessage>,
+    currentUserId: String,
+    busy: Boolean,
+    onGroup: (String) -> Unit,
+    onSend: (String) -> Unit,
+) {
+    var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    LaunchedEffect(messages.size, selectedGroupId) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+    val group = groups.firstOrNull { it.id == selectedGroupId }
+    Column(modifier.fillMaxSize().padding(16.dp)) {
+        ScreenTitle("Group chat", "Messages are shared with everyone in the selected group.")
+        if (groups.isNotEmpty()) GroupPicker(groups, selectedGroupId, onGroup)
+        Spacer(Modifier.height(10.dp))
+        if (groups.isEmpty()) {
+            InfoCard("No groups yet", "Create a group and add friends to start chatting.")
+        } else {
+            Text(group?.let(::groupTitle) ?: "Select a group", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (messages.isEmpty()) {
+                    item { InfoCard("No messages yet", "Send the first message to your group.") }
+                }
+                items(messages, key = { it.id }) { message ->
+                    val mine = message.senderId == currentUserId
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(.82f),
+                            colors = CardDefaults.cardColors(containerColor = if (mine) PaleGreen else Color.White),
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                if (!mine) Text(message.senderName, color = Forest, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                Text(message.body, color = Ink, fontSize = 14.sp)
+                                Text(chatTime(message.createdAt), color = Muted, fontSize = 10.sp, modifier = Modifier.align(Alignment.End))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(2000) },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Write a message…") },
+                    maxLines = 4,
+                )
+                Button(
+                    onClick = { val text = draft.trim(); if (text.isNotEmpty()) { draft = ""; onSend(text) } },
+                    enabled = !busy && draft.isNotBlank() && selectedGroupId.isNotBlank(),
+                ) { Text("Send") }
+            }
+        }
     }
 }
 
@@ -608,22 +715,22 @@ private fun MerchantScreen(
 ) {
     var createOpen by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize().padding(16.dp)) {
-        ScreenTitle("İşletme", "Adisyon, QR ve zincirdeki ödeme durumu.")
+        ScreenTitle("Business", "Bills, QR codes, and on-chain payment status.")
         WalletCard(walletAddress, onWalletConnect)
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = { launch { refresh() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Ödeme durumlarını yenile") }
+        OutlinedButton(onClick = { launch { refresh() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Refresh payment status") }
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(bills, key = { it.id }) { bill ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp), modifier = Modifier.clickable { onOpen(bill) }) {
                     Column(Modifier.fillMaxWidth().padding(15.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) { Text(bill.merchant, color = Ink, fontWeight = FontWeight.Bold); Text("${bill.code} · ${bill.items.size} ürün", color = Muted, fontSize = 11.sp) }
+                            Column(Modifier.weight(1f)) { Text(bill.merchant, color = Ink, fontWeight = FontWeight.Bold); Text("${bill.code} · ${bill.items.size} items", color = Muted, fontSize = 11.sp) }
                             Text(moneyMinor(bill.totalMinor), color = Forest, fontWeight = FontWeight.Bold)
                         }
                         Spacer(Modifier.height(6.dp))
-                        Text("Ödenen ${moneyMinor(bill.paidMinor)} · Kalan ${moneyMinor((bill.totalMinor - bill.paidMinor).coerceAtLeast(0))}", color = Ink, fontSize = 12.sp)
-                        Text("Durum: ${bill.chainStatus.ifBlank { if (bill.requestsCreated) "Ödeme bekliyor" else "Bölüştürme bekliyor" }} · Süre: ${timeLeft(bill.expiresAt)}", color = Muted, fontSize = 11.sp)
+                        Text("Paid ${moneyMinor(bill.paidMinor)} · Remaining ${moneyMinor((bill.totalMinor - bill.paidMinor).coerceAtLeast(0))}", color = Ink, fontSize = 12.sp)
+                        Text("Status: ${bill.chainStatus.ifBlank { if (bill.requestsCreated) "Payment pending" else "Split pending" }} · Time left: ${timeLeft(bill.expiresAt)}", color = Muted, fontSize = 11.sp)
                         if (bill.participants.isNotEmpty()) {
                             Spacer(Modifier.height(5.dp))
                             bill.participants.forEach { participant ->
@@ -633,17 +740,17 @@ private fun MerchantScreen(
                         if (bill.chainStatus == "funded") {
                             Spacer(Modifier.height(8.dp))
                             Button(onClick = { onSettle(bill) }, enabled = !busy && walletAddress.isNotBlank() && walletAddress == bill.merchantWallet, modifier = Modifier.fillMaxWidth()) {
-                                Text(if (walletAddress == bill.merchantWallet) "Tutarı işletme cüzdanına aktar" else "İşletme Phantom cüzdanı gerekli")
+                                Text(if (walletAddress == bill.merchantWallet) "Transfer funds to the business wallet" else "Business Phantom wallet required")
                             }
                         }
-                        if (bill.chainStatus == "settled") Text("Devnet USDC işletme cüzdanına aktarıldı.", color = Forest, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                        if (bill.chainStatus == "settled") Text("Devnet USDC was transferred to the business wallet.", color = Forest, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                 }
             }
-            if (bills.isEmpty()) item { InfoCard("Adisyon yok", "İlk adisyonunu oluştur; ürün ve tutarlar sunucuda saklanır.") }
+            if (bills.isEmpty()) item { InfoCard("No bills", "Create your first bill. Items and amounts are saved on the server.") }
             if (activeBill != null) item { QrCard(activeBill) }
         }
-        Button(onClick = { createOpen = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("＋ Yeni adisyon") }
+        Button(onClick = { createOpen = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("＋ New bill") }
     }
     if (createOpen) NewBillDialog(onDismiss = { createOpen = false }) { merchant, location, table, lines ->
         createOpen = false
@@ -663,10 +770,10 @@ private fun QrCard(bill: Bill) {
     val payload = "allset://bill/${bill.code}"
     Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Adisyon QR kodu", color = Ink, fontWeight = FontWeight.Bold)
+            Text("Bill QR code", color = Ink, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp)); QrImage(payload, Modifier.size(210.dp))
             Text("${bill.merchant} · ${moneyMinor(bill.totalMinor)}", color = Muted, fontSize = 12.sp)
-            Text("${bill.code} · Telefon kamerasıyla okut", color = Forest, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text("${bill.code} · Scan with your phone camera", color = Forest, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -679,7 +786,7 @@ private fun QrImage(payload: String, modifier: Modifier = Modifier) {
             for (y in 0 until matrix.height) for (x in 0 until matrix.width) setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
         }
     }
-    Image(bitmap.asImageBitmap(), contentDescription = "Adisyon QR kodu", modifier = modifier)
+    Image(bitmap.asImageBitmap(), contentDescription = "Bill QR code", modifier = modifier)
 }
 
 @Composable
@@ -688,39 +795,39 @@ private fun PaymentsScreen(
     onPay: (PaymentRequest) -> Unit, onRefund: (PaymentRequest) -> Unit, onRefresh: () -> Unit,
 ) {
     Column(modifier.fillMaxSize().padding(16.dp)) {
-        ScreenTitle("Ödeme talepleri", "Devnet test USDC ile öde; cüzdan her işlemi ayrıca onaylar.")
-        OutlinedButton(onClick = onRefresh, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Ödemeleri yenile") }
+        ScreenTitle("Payment requests", "Pay with Devnet test USDC. Your wallet will ask you to approve each transaction.")
+        OutlinedButton(onClick = onRefresh, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Refresh payments") }
         Spacer(Modifier.height(10.dp))
-        if (requests.isEmpty()) InfoCard("Bekleyen talep yok", "Bir arkadaşın adisyonu bölüştürdüğünde ödeme talebin burada görünür.")
+        if (requests.isEmpty()) InfoCard("No pending requests", "Your payment request will appear here when a friend splits a bill.")
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(requests, key = { it.id }) { request ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.fillMaxWidth().padding(15.dp)) {
                         Text(request.merchant, color = Ink, fontWeight = FontWeight.Bold)
-                        Text("Adisyon ${request.code}", color = Muted, fontSize = 11.sp)
+                        Text("Bill ${request.code}", color = Muted, fontSize = 11.sp)
                         if (request.items.isNotEmpty()) {
                             Spacer(Modifier.height(7.dp))
-                            Text("Sana atanan ürünler", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            Text("Items assigned to you", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                             request.items.forEach { item ->
                                 Text("${item.name} × ${item.quantity} · ${moneyMinor(item.totalMinor)}", color = Muted, fontSize = 11.sp)
                             }
                         }
                         Spacer(Modifier.height(8.dp)); Text(moneyMinor(request.amountMinor), color = Forest, fontSize = 23.sp, fontWeight = FontWeight.Bold)
                         val expired = System.currentTimeMillis() / 1000 >= request.expiresAt
-                        Text(when (request.status) { "paid" -> "Zincirde ödendi"; "refunded" -> "İade edildi"; else -> if (expired) "Süre doldu" else "Ödeme bekliyor · ${timeLeft(request.expiresAt)}" }, color = Muted, fontSize = 11.sp)
+                        Text(when (request.status) { "paid" -> "Paid on-chain"; "refunded" -> "Refunded"; else -> if (expired) "Expired" else "Payment pending · ${timeLeft(request.expiresAt)}" }, color = Muted, fontSize = 11.sp)
                         if (request.status == "pending" && !expired && request.billStatus !in listOf("settled", "refunded")) {
                             Spacer(Modifier.height(8.dp))
-                            if (walletAddress.isBlank()) Text("Ödeme için önce Hesap sekmesinden Phantom cüzdanını bağla.", color = Muted, fontSize = 11.sp)
-                            Button(onClick = { onPay(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Devnet USDC ile öde") }
+                            if (walletAddress.isBlank()) Text("Connect your Phantom wallet from the Account tab before paying.", color = Muted, fontSize = 11.sp)
+                            Button(onClick = { onPay(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Pay with Devnet USDC") }
                         }
                         if (request.status == "paid" && expired && request.billStatus in listOf("refunding", "open")) {
                             Spacer(Modifier.height(8.dp))
-                            Button(onClick = { onRefund(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Devnet USDC iadesini al") }
+                            Button(onClick = { onRefund(request) }, enabled = !busy && walletAddress.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Claim Devnet USDC refund") }
                         }
                     }
                 }
             }
-            if (requests.isNotEmpty()) item { InfoCard("Test ağı", "Bu ekrandaki USDC gerçek para değildir. Her transfer Phantom onayı ister; cüzdanında test USDC ve işlem ücreti için Devnet SOL bulunmalı.") }
+            if (requests.isNotEmpty()) item { InfoCard("Test network", "USDC shown here is not real money. Each transfer requires Phantom approval. Your wallet needs test USDC and Devnet SOL for transaction fees.") }
         }
     }
 }
@@ -735,8 +842,8 @@ private fun GroupPicker(groups: List<FriendGroup>, selectedId: String, onSelect:
     var expanded by remember { mutableStateOf(false) }
     val current = groups.firstOrNull { it.id == selectedId }
     Box {
-        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text(current?.name ?: "Grup seç") }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) { groups.forEach { group -> DropdownMenuItem(text = { Text(group.name) }, onClick = { onSelect(group.id); expanded = false }) } }
+        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text(current?.let(::groupTitle) ?: "Select a group") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) { groups.forEach { group -> DropdownMenuItem(text = { Text(groupTitle(group)) }, onClick = { onSelect(group.id); expanded = false }) } }
     }
 }
 
@@ -744,23 +851,23 @@ private fun GroupPicker(groups: List<FriendGroup>, selectedId: String, onSelect:
 private fun NewBillDialog(onDismiss: () -> Unit, onCreate: (String, String, String, String) -> Unit) {
     var merchant by remember { mutableStateOf("") }; var location by remember { mutableStateOf("") }; var table by remember { mutableStateOf("") }
     var lines by remember { mutableStateOf("") }; var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Adisyon oluştur") }, text = {
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Create a bill") }, text = {
         Column(Modifier.height(440.dp).verticalScroll(rememberScrollState())) {
-            OutlinedTextField(merchant, { merchant = it }, label = { Text("İşletme adı") }, singleLine = true)
-            OutlinedTextField(location, { location = it }, label = { Text("Konum (isteğe bağlı)") }, singleLine = true)
-            OutlinedTextField(table, { table = it }, label = { Text("Masa (isteğe bağlı)") }, singleLine = true)
+            OutlinedTextField(merchant, { merchant = it }, label = { Text("Business name") }, singleLine = true)
+            OutlinedTextField(location, { location = it }, label = { Text("Location (optional)") }, singleLine = true)
+            OutlinedTextField(table, { table = it }, label = { Text("Table (optional)") }, singleLine = true)
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(lines, { lines = it }, label = { Text("Ürünler") }, placeholder = { Text("Kahve | 2 | 75,00\nPasta | 1 | 120,00") }, minLines = 4)
-            Text("Her satıra ürün | adet | TL fiyatı yaz. Devnet'te aynı rakam test USDC olur.", color = Muted, fontSize = 10.sp)
+            OutlinedTextField(lines, { lines = it }, label = { Text("Items") }, placeholder = { Text("Coffee | 2 | 75.00\nCake | 1 | 120.00") }, minLines = 4)
+            Text("Enter one item per line as item | quantity | TRY price. On Devnet, the same amount is used as test USDC.", color = Muted, fontSize = 10.sp)
             if (error != null) Text(error!!, color = Color(0xFFAD493F), fontSize = 11.sp)
         }
-    }, confirmButton = { Button(onClick = { try { parseBillLines(lines); if (merchant.isBlank()) error = "İşletme adını yaz." else { error = null; onCreate(merchant.trim(),location.trim(),table.trim(),lines) } } catch (e: Exception) { error = e.message } }) { Text("Adisyonu kaydet") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç") } })
+    }, confirmButton = { Button(onClick = { try { parseBillLines(lines); if (merchant.isBlank()) error = "Enter a business name." else { error = null; onCreate(merchant.trim(),location.trim(),table.trim(),lines) } } catch (e: Exception) { error = e.message } }) { Text("Save bill") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable
 private fun TextInputDialog(title: String, label: String, action: String, onDismiss: () -> Unit, onSubmit: (String) -> Unit) {
     var value by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = { OutlinedTextField(value, { value = it }, label = { Text(label) }, singleLine = true) }, confirmButton = { Button(onClick = { if (value.isNotBlank()) onSubmit(value.trim()) }, enabled = value.isNotBlank()) { Text(action) } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç") } })
+    AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = { OutlinedTextField(value, { value = it }, label = { Text(label) }, singleLine = true) }, confirmButton = { Button(onClick = { if (value.isNotBlank()) onSubmit(value.trim()) }, enabled = value.isNotBlank()) { Text(action) } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable
@@ -786,6 +893,10 @@ private fun JSONObject.toGroup(): FriendGroup {
     val list = optJSONArray("members") ?: JSONArray()
     return FriendGroup(getString("id"), optString("name"), optString("ownerId"), (0 until list.length()).map { list.getJSONObject(it).toPerson() })
 }
+private fun JSONObject.toChatMessage() = ChatMessage(
+    getString("id"), optString("group_id"), optString("user_id"),
+    optString("sender_name", "Member"), optString("body"), optLong("created_at"),
+)
 private fun JSONObject.toBill(): Bill {
     val rawItems = optJSONArray("items") ?: JSONArray()
     val rawPeople = optJSONArray("participants") ?: JSONArray()
@@ -809,24 +920,28 @@ private fun JSONObject.toPaymentRequest() = PaymentRequest(
 )
 
 private fun participantStatus(status: String): String = when (status) {
-    "paid" -> "ödendi"
-    "refunded" -> "iade edildi"
-    "pending" -> "ödeme bekliyor"
-    else -> status
+    "paid" -> "Paid"
+    "refunded" -> "Refunded"
+    "pending" -> "Payment pending"
+    else -> status.replaceFirstChar { it.uppercase(Locale.US) }
 }
 
 private fun parseBillLines(raw: String): JSONArray {
     val result = JSONArray()
     raw.lines().filter { it.isNotBlank() }.forEach { line ->
         val parts = line.split("|").map { it.trim() }
-        if (parts.size != 3) throw IllegalArgumentException("Her ürün satırını Ürün | adet | birim fiyat biçiminde yaz.")
-        val quantity = parts[1].toIntOrNull() ?: throw IllegalArgumentException("Ürün adedi sayı olmalı.")
-        val price = try { BigDecimal(parts[2].replace(',', '.')).movePointRight(2).longValueExact() } catch (_: Exception) { throw IllegalArgumentException("Fiyatı 12,50 gibi TL olarak yaz.") }
-        if (parts[0].isBlank() || quantity !in 1..500 || price < 0) throw IllegalArgumentException("Ürün adı, adet veya fiyat geçersiz.")
+        if (parts.size != 3) throw IllegalArgumentException("Enter each item as item | quantity | unit price.")
+        val quantity = parts[1].toIntOrNull() ?: throw IllegalArgumentException("Item quantity must be a number.")
+        val price = try { BigDecimal(parts[2].replace(',', '.')).movePointRight(2).longValueExact() } catch (_: Exception) { throw IllegalArgumentException("Enter the price in TRY, for example 12.50.") }
+        if (parts[0].isBlank() || quantity !in 1..500 || price < 0) throw IllegalArgumentException("Item name, quantity, or price is invalid.")
         result.put(JSONObject().put("name", parts[0]).put("quantity", quantity).put("unitPriceMinor", price))
     }
-    if (result.length() == 0) throw IllegalArgumentException("En az bir ürün ekle.")
+    if (result.length() == 0) throw IllegalArgumentException("Add at least one item.")
     return result
 }
 
-private fun moneyMinor(minor: Long): String = "₺" + "%.2f".format(java.util.Locale.forLanguageTag("tr-TR"), minor / 100.0)
+private fun moneyMinor(minor: Long): String = "₺" + "%.2f".format(Locale.US, minor / 100.0)
+
+private fun chatTime(timestamp: Long): String = SimpleDateFormat("HH:mm", Locale.US).format(Date(timestamp * 1000))
+
+private fun groupTitle(group: FriendGroup): String = if (group.name == "Arkadaşlarım") "My Friends" else group.name

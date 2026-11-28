@@ -27,11 +27,11 @@ internal object Api {
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val response = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             val json = if (response.isBlank()) JSONObject() else JSONObject(response)
-            if (status !in 200..299) throw IOException(json.optString("error", "İstek tamamlanamadı."))
+            if (status !in 200..299) throw IOException(json.optString("error", "The request could not be completed."))
             return json
         } catch (e: IOException) {
             if (e.message?.contains("failed to connect", ignoreCase = true) == true || e.message?.contains("unable to resolve", ignoreCase = true) == true) {
-                throw IOException("AllSet sunucusuna bağlanılamadı. Bilgisayarda allset-backend/start.command dosyasını aç.")
+                throw IOException("Could not connect to the AllSet server. Open allset-backend/start.command on your computer.")
             }
             throw e
         } finally {

@@ -1,3 +1,6 @@
 [workspace]
 members = ["programs/allset_escrow"]
 resolver = "2"
+
+[profile.release]
+overflow-checks = true
