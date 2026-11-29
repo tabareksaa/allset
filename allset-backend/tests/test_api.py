@@ -41,6 +41,30 @@ class ApiTest(unittest.TestCase):
         self.thread.join(timeout=2)
         self.temp.cleanup()
 
+    def test_env_file_values_are_loaded_without_overriding_shell_values(self):
+        file_value = "ALLSET_TEST_ENV_FILE_VALUE"
+        shell_value = "ALLSET_TEST_ENV_SHELL_VALUE"
+        old_file_value = os.environ.pop(file_value, None)
+        old_shell_value = os.environ.get(shell_value)
+        try:
+            os.environ[shell_value] = "from-shell"
+            env_path = Path(self.temp.name) / ".env"
+            env_path.write_text(
+                f'{file_value}="from-file"\n{shell_value}=from-env-file\n',
+                encoding="utf-8",
+            )
+            server.load_env_file(env_path)
+            self.assertEqual(os.environ[file_value], "from-file")
+            self.assertEqual(os.environ[shell_value], "from-shell")
+        finally:
+            os.environ.pop(file_value, None)
+            if old_file_value is not None:
+                os.environ[file_value] = old_file_value
+            if old_shell_value is None:
+                os.environ.pop(shell_value, None)
+            else:
+                os.environ[shell_value] = old_shell_value
+
     def request(self, method, path, token=None, body=None):
         headers = {"Accept": "application/json"}
         raw = None
