@@ -18,7 +18,7 @@ from solders.pubkey import Pubkey
 from solders.transaction import Transaction
 
 DEVNET_RPC = "https://api.devnet.solana.com"
-DEFAULT_PROGRAM_ID = "5vNQ9pD2DK3BUB4hEh8DnkSd3YQVj3vm3JW9gViLsr1y"
+DEFAULT_PROGRAM_ID = "Buqk5qPj7Es3VU8fXPdnJs13TeiRvE8XZnS5oDVLwo2S"
 DEVNET_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
 TOKEN_PROGRAM_ID = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
 ASSOCIATED_TOKEN_PROGRAM_ID = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
